@@ -252,18 +252,18 @@ func TestGetOfflineTaskSendsPageQuery(t *testing.T) {
 			t.Fatalf("page must be sent in query parameters: %s", r.URL)
 		}
 		pages = append(pages, page)
-		var tasks []sdk.OfflineTask
+		var tasks []OfflineTask
 		switch page {
 		case 1:
-			tasks = []sdk.OfflineTask{{InfoHash: "a"}, {InfoHash: "b"}}
+			tasks = []OfflineTask{{InfoHash: "a"}, {InfoHash: "b"}}
 		case 2:
-			tasks = []sdk.OfflineTask{{InfoHash: "c"}, {InfoHash: "d"}}
+			tasks = []OfflineTask{{InfoHash: "c"}, {InfoHash: "d"}}
 		case 3:
-			tasks = []sdk.OfflineTask{{InfoHash: "wanted", Status: 2, PercentDone: 100, Size: 123}}
+			tasks = []OfflineTask{{InfoHash: "wanted", Status: 2, PercentDone: 100, Size: 123}}
 		default:
 			t.Fatalf("unexpected page %d", page)
 		}
-		_ = json.NewEncoder(w).Encode(sdk.Resp[sdk.OfflineTaskListResp]{State: true, Data: sdk.OfflineTaskListResp{
+		_ = json.NewEncoder(w).Encode(sdk.Resp[OfflineTaskListResp]{State: true, Data: OfflineTaskListResp{
 			Page: page, PageCount: 3, Count: 5, Tasks: tasks,
 		}})
 	})
@@ -276,43 +276,127 @@ func TestGetOfflineTaskSendsPageQuery(t *testing.T) {
 	}
 }
 
+func TestOfflineTaskListRespUnmarshalPercentDone(t *testing.T) {
+	raw := `{
+		"page": 1,
+		"page_count": 1,
+		"count": 6,
+		"tasks": [
+			{"info_hash": "float-num", "status": 1, "percentDone": 69.2703},
+			{"info_hash": "int-num", "status": 2, "percentDone": 100},
+			{"info_hash": "float-str", "status": 1, "percentDone": " 42.5 "},
+			{"info_hash": "int-str", "status": 2, "percentDone": "100"},
+			{"info_hash": "empty-str", "status": 0, "percentDone": ""},
+			{"info_hash": "null-val", "status": 0, "percentDone": null}
+		]
+	}`
+	var resp OfflineTaskListResp
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	want := []float64{69.2703, 100, 42.5, 100, 0, 0}
+	if len(resp.Tasks) != len(want) {
+		t.Fatalf("tasks len = %d, want %d", len(resp.Tasks), len(want))
+	}
+	for i, w := range want {
+		if math.Abs(float64(resp.Tasks[i].PercentDone)-w) > 1e-9 {
+			t.Errorf("task[%d] (%s) percentDone = %v, want %v", i, resp.Tasks[i].InfoHash, resp.Tasks[i].PercentDone, w)
+		}
+	}
+
+	for _, invalid := range []string{
+		`{"percentDone":"abc"}`,
+		`{"percentDone":"NaN"}`,
+		`{"percentDone":"Inf"}`,
+		`{"percentDone":true}`,
+		`{"percentDone":{}}`,
+		`{"percentDone":[]}`,
+	} {
+		var task OfflineTask
+		if err := json.Unmarshal([]byte(invalid), &task); err == nil {
+			t.Errorf("invalid payload %s unmarshaled to %+v", invalid, task)
+		}
+	}
+}
+
+func TestGetOfflineTaskHandlesFractionalPercentDone(t *testing.T) {
+	d := newOfflineTestDriver(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{
+			"state": true,
+			"data": {
+				"page": 1,
+				"page_count": 1,
+				"count": 2,
+				"tasks": [
+					{"info_hash": "downloading", "status": 1, "percentDone": 69.2703, "size": 2048, "name": "active.mkv"},
+					{"info_hash": "completed", "status": 2, "percentDone": 100, "size": 4096, "name": "done.mkv"}
+				]
+			}
+		}`)
+	})
+
+	downloading, err := d.GetOfflineTaskForAccount(context.Background(), "12345", "downloading")
+	if err != nil || downloading == nil {
+		t.Fatalf("downloading lookup = %+v, error = %v", downloading, err)
+	}
+	if math.Abs(float64(downloading.PercentDone)-69.2703) > 1e-9 || !downloading.IsRunning() {
+		t.Fatalf("unexpected downloading task: %+v", downloading)
+	}
+
+	completed, err := d.GetOfflineTaskForAccount(context.Background(), "12345", "completed")
+	if err != nil || completed == nil {
+		t.Fatalf("completed lookup = %+v, error = %v", completed, err)
+	}
+	if float64(completed.PercentDone) != 100 || !completed.IsDone() {
+		t.Fatalf("unexpected completed task: %+v", completed)
+	}
+
+	listResp, err := d.OfflineList(context.Background())
+	if err != nil || listResp == nil || len(listResp.Tasks) != 2 {
+		t.Fatalf("offline list = %+v, error = %v", listResp, err)
+	}
+	if math.Abs(float64(listResp.Tasks[0].PercentDone)-69.2703) > 1e-9 {
+		t.Fatalf("unexpected first task percentDone: %v", listResp.Tasks[0].PercentDone)
+	}
+}
+
 func TestFindOfflineTaskRequiresCompletePages(t *testing.T) {
-	page := func(n, pages, count int, hashes ...string) *sdk.OfflineTaskListResp {
-		resp := &sdk.OfflineTaskListResp{Page: n, PageCount: pages, Count: count}
+	page := func(n, pages, count int, hashes ...string) *OfflineTaskListResp {
+		resp := &OfflineTaskListResp{Page: n, PageCount: pages, Count: count}
 		for _, hash := range hashes {
-			resp.Tasks = append(resp.Tasks, sdk.OfflineTask{InfoHash: hash})
+			resp.Tasks = append(resp.Tasks, OfflineTask{InfoHash: hash})
 		}
 		return resp
 	}
 	tests := []struct {
 		name    string
-		pages   []*sdk.OfflineTaskListResp
+		pages   []*OfflineTaskListResp
 		wantErr bool
 		found   bool
 	}{
-		{"empty account", []*sdk.OfflineTaskListResp{page(1, 0, 0)}, false, false},
-		{"empty page one", []*sdk.OfflineTaskListResp{page(1, 1, 0)}, false, false},
-		{"complete absence", []*sdk.OfflineTaskListResp{page(1, 2, 3, "a", "b"), page(2, 2, 3, "c")}, false, false},
-		{"found early", []*sdk.OfflineTaskListResp{page(1, 2, 3, "wanted", "b")}, false, true},
-		{"nil page", []*sdk.OfflineTaskListResp{nil}, true, false},
-		{"zero value page", []*sdk.OfflineTaskListResp{{}}, true, false},
-		{"wrong page number", []*sdk.OfflineTaskListResp{page(2, 2, 2, "a")}, true, false},
-		{"negative count", []*sdk.OfflineTaskListResp{page(1, 1, -1)}, true, false},
-		{"negative pages", []*sdk.OfflineTaskListResp{page(1, -1, 0)}, true, false},
-		{"contradictory empty count", []*sdk.OfflineTaskListResp{page(1, 1, 0, "a")}, true, false},
-		{"zero pages with data", []*sdk.OfflineTaskListResp{page(1, 0, 1, "a")}, true, false},
-		{"empty intermediate page", []*sdk.OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 2, 2)}, true, false},
-		{"count changed", []*sdk.OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 2, 3, "b")}, true, false},
-		{"page count changed", []*sdk.OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 3, 2, "b")}, true, false},
-		{"repeated page", []*sdk.OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 2, 2, "a")}, true, false},
-		{"empty item hash", []*sdk.OfflineTaskListResp{page(1, 1, 1, "")}, true, false},
-		{"too few items", []*sdk.OfflineTaskListResp{page(1, 1, 2, "a")}, true, false},
-		{"too many items", []*sdk.OfflineTaskListResp{page(1, 1, 1, "a", "b")}, true, false},
+		{"empty account", []*OfflineTaskListResp{page(1, 0, 0)}, false, false},
+		{"empty page one", []*OfflineTaskListResp{page(1, 1, 0)}, false, false},
+		{"complete absence", []*OfflineTaskListResp{page(1, 2, 3, "a", "b"), page(2, 2, 3, "c")}, false, false},
+		{"found early", []*OfflineTaskListResp{page(1, 2, 3, "wanted", "b")}, false, true},
+		{"nil page", []*OfflineTaskListResp{nil}, true, false},
+		{"zero value page", []*OfflineTaskListResp{{}}, true, false},
+		{"wrong page number", []*OfflineTaskListResp{page(2, 2, 2, "a")}, true, false},
+		{"negative count", []*OfflineTaskListResp{page(1, 1, -1)}, true, false},
+		{"negative pages", []*OfflineTaskListResp{page(1, -1, 0)}, true, false},
+		{"contradictory empty count", []*OfflineTaskListResp{page(1, 1, 0, "a")}, true, false},
+		{"zero pages with data", []*OfflineTaskListResp{page(1, 0, 1, "a")}, true, false},
+		{"empty intermediate page", []*OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 2, 2)}, true, false},
+		{"count changed", []*OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 2, 3, "b")}, true, false},
+		{"page count changed", []*OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 3, 2, "b")}, true, false},
+		{"repeated page", []*OfflineTaskListResp{page(1, 2, 2, "a"), page(2, 2, 2, "a")}, true, false},
+		{"empty item hash", []*OfflineTaskListResp{page(1, 1, 1, "")}, true, false},
+		{"too few items", []*OfflineTaskListResp{page(1, 1, 2, "a")}, true, false},
+		{"too many items", []*OfflineTaskListResp{page(1, 1, 1, "a", "b")}, true, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
-			got, err := findOfflineTask(context.Background(), "wanted", func(_ context.Context, p int64) (*sdk.OfflineTaskListResp, error) {
+			got, err := findOfflineTask(context.Background(), "wanted", func(_ context.Context, p int64) (*OfflineTaskListResp, error) {
 				calls++
 				if p < 1 || int(p) > len(tt.pages) {
 					t.Fatalf("unnecessary query of page %d", p)
@@ -331,9 +415,9 @@ func TestFindOfflineTaskRequiresCompletePages(t *testing.T) {
 
 func TestFindOfflineTaskDoesNotTurnQueryFailureIntoAbsence(t *testing.T) {
 	queryErr := errors.New("page unavailable")
-	_, err := findOfflineTask(context.Background(), "wanted", func(_ context.Context, p int64) (*sdk.OfflineTaskListResp, error) {
+	_, err := findOfflineTask(context.Background(), "wanted", func(_ context.Context, p int64) (*OfflineTaskListResp, error) {
 		if p == 1 {
-			return &sdk.OfflineTaskListResp{Page: 1, PageCount: 2, Count: 2, Tasks: []sdk.OfflineTask{{InfoHash: "a"}}}, nil
+			return &OfflineTaskListResp{Page: 1, PageCount: 2, Count: 2, Tasks: []OfflineTask{{InfoHash: "a"}}}, nil
 		}
 		return nil, queryErr
 	})
@@ -342,7 +426,7 @@ func TestFindOfflineTaskDoesNotTurnQueryFailureIntoAbsence(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = findOfflineTask(ctx, "wanted", func(context.Context, int64) (*sdk.OfflineTaskListResp, error) {
+	_, err = findOfflineTask(ctx, "wanted", func(context.Context, int64) (*OfflineTaskListResp, error) {
 		t.Fatal("query sent after cancellation")
 		return nil, nil
 	})

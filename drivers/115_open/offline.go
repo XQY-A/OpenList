@@ -2,8 +2,10 @@ package _115_open
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +13,105 @@ import (
 	sdk "github.com/OpenListTeam/115-sdk-go"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 )
+
+// FlexibleFloat64 unmarshals numeric JSON values whether 115 Open returns
+// integers, decimals, quoted numeric strings, empty strings, or null.
+type FlexibleFloat64 float64
+
+func (f *FlexibleFloat64) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*f = 0
+		return nil
+	}
+	if s[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("invalid float value %q", raw)
+		}
+		*f = FlexibleFloat64(v)
+		return nil
+	}
+	var v float64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("invalid float value %s", s)
+	}
+	*f = FlexibleFloat64(v)
+	return nil
+}
+
+// OfflineTaskListResp mirrors sdk.OfflineTaskListResp while tolerating
+// fractional or string-encoded percentDone values returned by 115 Open.
+type OfflineTaskListResp struct {
+	Page      int           `json:"page"`
+	PageCount int           `json:"page_count"`
+	Count     int           `json:"count"`
+	Tasks     []OfflineTask `json:"tasks"`
+}
+
+// OfflineTask mirrors sdk.OfflineTask with FlexibleFloat64 for PercentDone
+// because 115 Open returns fractional percentages (e.g. 69.2703) while a task
+// is downloading.
+type OfflineTask struct {
+	InfoHash     string          `json:"info_hash"`
+	AddTime      int64           `json:"add_time"`
+	PercentDone  FlexibleFloat64 `json:"percentDone"`
+	Size         int64           `json:"size"`
+	Name         string          `json:"name"`
+	LastUpdate   int64           `json:"last_update"`
+	FileID       string          `json:"file_id"`
+	DeleteFileID string          `json:"delete_file_id"`
+	Status       int             `json:"status"`
+	URL          string          `json:"url"`
+	WpPathID     string          `json:"wp_path_id"`
+	Def2         int             `json:"def2"`
+	PlayLong     int             `json:"play_long"`
+	CanAppeal    int             `json:"can_appeal"`
+}
+
+func (t *OfflineTask) IsTodo() bool {
+	return t.Status == 0
+}
+
+func (t *OfflineTask) IsRunning() bool {
+	return t.Status == 1
+}
+
+func (t *OfflineTask) IsDone() bool {
+	return t.Status == 2
+}
+
+func (t *OfflineTask) IsFailed() bool {
+	return t.Status == -1
+}
+
+func (t *OfflineTask) GetStatus() string {
+	if t.IsTodo() {
+		return "Ready to start offline download"
+	}
+	if t.IsDone() {
+		return "Offline download completed"
+	}
+	if t.IsFailed() {
+		return "Offline download failed"
+	}
+	if t.IsRunning() {
+		return "Offline task downloading"
+	}
+	return fmt.Sprintf("Unknown status: %d", t.Status)
+}
 
 // OfflineTaskRejectedError means this attempt is known not to have been
 // accepted. Other submission errors may have lost a successful cloud receipt
@@ -189,7 +290,7 @@ func (d *Open115) deleteOfflineTask(ctx context.Context, infoHash string, delete
 	return d.client.DeleteOfflineTask(ctx, infoHash, deleteFiles)
 }
 
-func (d *Open115) OfflineList(ctx context.Context) (*sdk.OfflineTaskListResp, error) {
+func (d *Open115) OfflineList(ctx context.Context) (*OfflineTaskListResp, error) {
 	if err := d.offlineMu.RLock(ctx); err != nil {
 		return nil, err
 	}
@@ -200,13 +301,14 @@ func (d *Open115) OfflineList(ctx context.Context) (*sdk.OfflineTaskListResp, er
 	return d.offlineListPage(ctx, 1)
 }
 
-func (d *Open115) offlineListPage(ctx context.Context, page int64) (*sdk.OfflineTaskListResp, error) {
+func (d *Open115) offlineListPage(ctx context.Context, page int64) (*OfflineTaskListResp, error) {
 	if err := d.WaitLimit(ctx); err != nil {
 		return nil, err
 	}
-	// SDK v0.2.6 sends page as GET form data, which Resty omits. Use a query
-	// parameter so requests beyond page one actually advance through the list.
-	var resp sdk.OfflineTaskListResp
+	// SDK v0.2.6 sends page as GET form data, which Resty omits, and defines
+	// OfflineTask.PercentDone as int even though 115 Open returns floats. Use a
+	// query parameter and local response types so all pages unmarshal cleanly.
+	var resp OfflineTaskListResp
 	_, err := d.client.AuthRequest(ctx, sdk.ApiOfflineList, http.MethodGet, &resp, sdk.ReqWithQuery(sdk.Form{
 		"page": strconv.FormatInt(page, 10),
 	}))
@@ -218,11 +320,11 @@ func (d *Open115) offlineListPage(ctx context.Context, page int64) (*sdk.Offline
 
 // GetOfflineTask returns nil only after a complete, consistent list proves the
 // hash is absent. A changed or malformed page must not authorize cloud cleanup.
-func (d *Open115) GetOfflineTask(ctx context.Context, infoHash string) (*sdk.OfflineTask, error) {
+func (d *Open115) GetOfflineTask(ctx context.Context, infoHash string) (*OfflineTask, error) {
 	return d.GetOfflineTaskForAccount(ctx, d.AccountID(), infoHash)
 }
 
-func (d *Open115) GetOfflineTaskForAccount(ctx context.Context, accountID, infoHash string) (*sdk.OfflineTask, error) {
+func (d *Open115) GetOfflineTaskForAccount(ctx context.Context, accountID, infoHash string) (*OfflineTask, error) {
 	if err := d.offlineMu.RLock(ctx); err != nil {
 		return nil, err
 	}
@@ -233,7 +335,7 @@ func (d *Open115) GetOfflineTaskForAccount(ctx context.Context, accountID, infoH
 	return findOfflineTask(ctx, infoHash, d.offlineListPage)
 }
 
-func findOfflineTask(ctx context.Context, infoHash string, listPage func(context.Context, int64) (*sdk.OfflineTaskListResp, error)) (*sdk.OfflineTask, error) {
+func findOfflineTask(ctx context.Context, infoHash string, listPage func(context.Context, int64) (*OfflineTaskListResp, error)) (*OfflineTask, error) {
 	if strings.TrimSpace(infoHash) == "" {
 		return nil, errors.New("offline task hash is required")
 	}
@@ -264,7 +366,7 @@ func findOfflineTask(ctx context.Context, infoHash string, listPage func(context
 		if pageCount < page || pageCount > count || len(resp.Tasks) == 0 {
 			return nil, fmt.Errorf("115 Open returned incomplete offline pagination at page %d", page)
 		}
-		var found *sdk.OfflineTask
+		var found *OfflineTask
 		for _, item := range resp.Tasks {
 			if item.InfoHash == "" {
 				return nil, errors.New("115 Open returned an offline task without a hash")
