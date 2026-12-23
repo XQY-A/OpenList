@@ -1,6 +1,6 @@
 ARG BASE_IMAGE_TAG=base
 
-FROM golang:1.27.3-alpine AS go-toolchain
+FROM golang:1.27.4-alpine AS go-toolchain
 
 FROM node:24.22.2-alpine AS builder
 RUN apk add --no-cache bash ca-certificates git gcc musl-dev && \

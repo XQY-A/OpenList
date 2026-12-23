@@ -2,7 +2,7 @@
   "repository": "XQY-A/OpenList",
   "upstream_repository": "OpenListTeam/OpenList",
   "branch": "custom/115",
-  "upstream_commit": "7c26f1012c2951441233dce4ef309753fc76165d",
+  "upstream_commit": "8694677b03d89985cdff144daa0e92b0f14eaabf",
   "frontend_repository": "XQY-A/OpenList-Frontend",
   "automatic_paths": [
     "docs/**",
