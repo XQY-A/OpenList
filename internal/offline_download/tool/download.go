@@ -44,8 +44,9 @@ type DownloadTask struct {
 	open115               *model.OfflineDownload115Task
 	open115Store          offline115Store
 	cloudName             string
-	deleteSourceFile      bool
-	sourceFileDeleteState string
+	deleteSourceFile       bool
+	sourceFileDeleteState  string
+	canceledForCloudDelete bool
 }
 
 func (t *DownloadTask) Run() error {

@@ -148,13 +148,16 @@ transfer and temporary-file behavior.
 When `true`, the operation applies only to `115 Open` download tasks. Other
 tools, `115 Cloud`, and `offline_download_transfer` tasks return a conflict and
 remain in the list. A task must have a reliable cloud receipt and its original
-storage/account binding, and its local state must be succeeded, failed or
-canceled. Use the existing cancel action for an active local task.
+storage/account binding. Active local tasks (pending, running, waiting retry,
+canceling) are canceled before cloud deletion runs, so they no longer need to
+finish first.
 
 Before cloud deletion, the server checks the current bound account and queries
-the cloud task. Only cloud status `2` (completed), `-1` (failed), or a reliable
-complete lookup proving absence is accepted. A currently running cloud task,
-unknown status, account change or query failure leaves the local task intact.
+the cloud task. Cloud tasks in any state (including queued `0`, downloading `1`,
+completed `2`, or failed `-1`) are deleted via the 115 offline delete API; a
+reliable complete lookup proving absence is also treated as deleted (for
+record-only cleanup). Account change, query failure, or an uncertain deletion
+response leaves the local task intact.
 Cloud requests and waits for task/account coordination are bounded by a timeout.
 
 Cloud deletion defaults to `del_source_file=0`, preserving downloaded files.
@@ -224,7 +227,7 @@ returns `data.results`, with the same structure for every target:
         "cloud_state": "none",
         "source_file_delete_state": "none",
         "code": 409,
-        "reason": "cloud_task_active",
+        "reason": "cloud_reference_missing",
         "error": "<explanation>"
       }
     ]
@@ -282,9 +285,11 @@ saved confirmation remains known. Interrupted file deletion restores as `unknown
 | `can_delete_source_file` | Whether the source file option is supported for this task and its saved cleanup intent |
 | `source_file_delete_state` | The independent source file deletion outcome |
 
-Computing availability does not query 115. A task may advertise availability
-while its cloud counterpart is still active; the deletion request checks again
-and returns a conflict. Clients must tolerate missing fields when connected to
+Computing availability does not query 115. A task with an accepted cloud
+receipt and valid storage/account binding advertises `can_delete_cloud_record: true`
+even while the local or cloud download is still active; the deletion request
+cancels any active local execution and validates the bound account again before
+querying and deleting on 115. Clients must tolerate missing fields when connected to
 an older backend. Enable source file deletion only when its capability is explicitly
 `true`; keep both deletion options unchecked by default. A prior cleanup that kept
 files cannot be upgraded to deleting them.

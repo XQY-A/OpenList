@@ -88,9 +88,6 @@ func (t *DownloadTask) cloudDeleteAllowedLocked() *CloudDeleteError {
 	if t.open115 != nil && t.open115.DeletedAt != nil {
 		return cloudDeleteConflict("task_removed", "the local task has already been removed")
 	}
-	if !isDownloadTerminal(t.Base.GetState()) {
-		return cloudDeleteConflict("task_not_finished", "only finished tasks support cloud record deletion")
-	}
 	if t.open115 == nil || t.open115.SubmissionState == SubmissionLegacy {
 		return cloudDeleteConflict("legacy_task", "historical 115 Open task has no reliable cloud reference")
 	}
@@ -257,6 +254,9 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 			return t.cloudDeleteResult(), err
 		}
 	}
+	// Cancel any active local execution after persisting cleanup ownership so
+	// run115 exits without dispatching a competing cloud deletion.
+	t.cancelForCloudDelete()
 	beforeDispatchError := func(cause *CloudDeleteError) (CloudDeleteResult, error) {
 		// This invocation has neither observed absence nor dispatched a
 		// mutation. A durable rollback lets a later request try normally.
@@ -280,13 +280,6 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 		}
 		if !firstAttempt {
 			return t.cloudDeleteResult(), cloudDeleteConflict("cloud_delete_unknown", "the previous cloud deletion outcome is unknown; refusing to delete a record that may belong to a new download")
-		}
-		switch status.State {
-		case 2, -1:
-		case 0, 1:
-			return beforeDispatchError(cloudDeleteConflict("cloud_task_active", "the cloud download is still active"))
-		default:
-			return beforeDispatchError(cloudDeleteConflict("cloud_state_unknown", "the cloud download state is not recognized"))
 		}
 		// Recheck the durable row after Lookup, since another process may
 		// have written a local tombstone while this request was querying.

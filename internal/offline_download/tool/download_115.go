@@ -445,10 +445,24 @@ func (t *DownloadTask) run115() error {
 	statusFailures := 0
 	for {
 		if t.Ctx().Err() != nil {
+			t.mu.RLock()
+			skipCloudDelete := t.canceledForCloudDelete || t.cloudDeleteStateLocked() != CloudDeleteNone || (t.open115 != nil && t.open115.DeletedAt != nil)
+			t.mu.RUnlock()
+			if skipCloudDelete {
+				return t.Ctx().Err()
+			}
 			// Cancellation retains the original record-only behavior. This
 			// independent context is bounded because the task's is canceled.
 			ctx, cancel := context.WithTimeout(context.Background(), open115Timeout)
 			unlock := lock115Account(reference.AccountID)
+			t.mu.RLock()
+			skipCloudDelete = t.canceledForCloudDelete || t.cloudDeleteStateLocked() != CloudDeleteNone || (t.open115 != nil && t.open115.DeletedAt != nil)
+			t.mu.RUnlock()
+			if skipCloudDelete {
+				unlock()
+				cancel()
+				return t.Ctx().Err()
+			}
 			err := client.Delete(ctx, reference, false)
 			unlock()
 			cancel()
@@ -483,6 +497,9 @@ func (t *DownloadTask) run115() error {
 				return status.Err
 			}
 			if status.Completed {
+				if err := t.Ctx().Err(); err != nil {
+					return err
+				}
 				return t.Transfer()
 			}
 		}

@@ -136,6 +136,25 @@ func (t *DownloadTask) Cancel() {
 	t.Persist()
 }
 
+// cancelForCloudDelete stops any active local execution before cloud record
+// deletion takes ownership of the 115 cloud cleanup, preventing run115 from
+// dispatching a competing record-only delete upon context cancellation.
+func (t *DownloadTask) cancelForCloudDelete() {
+	t.mu.Lock()
+	t.canceledForCloudDelete = true
+	if t.retired || isDownloadTerminal(t.Base.GetState()) {
+		t.mu.Unlock()
+		return
+	}
+	t.Base.SetState(tache.StateCanceling)
+	cancel := t.cancel
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	t.Persist()
+}
+
 func (t *DownloadTask) SetRetry(retry, maxRetry int) {
 	t.mu.Lock()
 	t.Base.SetRetry(retry, maxRetry)

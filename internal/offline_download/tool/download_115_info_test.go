@@ -1,11 +1,37 @@
 package tool
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/OpenListTeam/tache"
 )
+
+func TestDownload115InfoAdvertisesCloudDeleteForActiveTasks(t *testing.T) {
+	for _, state := range []tache.State{
+		tache.StatePending, tache.StateRunning, tache.StateWaitingRetry,
+		tache.StateBeforeRetry, tache.StateCanceling, tache.StateFailed,
+		tache.StateCanceled, tache.StateSucceeded,
+	} {
+		download, _, _ := newCloudDelete115TestTask(t, fmt.Sprintf("state-%d", state))
+		download.SetState(state)
+		info := download.Get115TaskInfo()
+		if !info.CanDeleteCloudRecord || info.CloudDeleteUnavailableReason != "" {
+			t.Fatalf("state %d: info = %+v, want can_delete_cloud_record=true with empty reason", state, info)
+		}
+	}
+
+	download, _, client := newCloudDelete115TestTask(t, "binding-error")
+	download.SetState(tache.StateRunning)
+	client.validateErr = &Open115ReferenceError{Reason: "account_changed", Err: errors.New("account changed")}
+	info := download.Get115TaskInfo()
+	if info.CanDeleteCloudRecord || info.CloudDeleteUnavailableReason != "account_changed" {
+		t.Fatalf("account_changed info = %+v", info)
+	}
+}
 
 func TestDownload115InfoCompatibility(t *testing.T) {
 	for _, name := range []string{"", "115 Cloud", "SimpleHttp", "aria2"} {

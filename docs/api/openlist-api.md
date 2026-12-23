@@ -282,13 +282,16 @@ transfer and temporary-file behavior.
 When `true`, the operation applies only to `115 Open` download tasks. Other
 tools, `115 Cloud`, and `offline_download_transfer` tasks return a conflict and
 remain in the list. A task must have a reliable cloud receipt and its original
-storage/account binding, and its local state must be succeeded, failed or
-canceled. Use the existing cancel action for an active local task.
+storage/account binding. Active local tasks (pending, running, waiting retry,
+canceling) are canceled before cloud deletion runs, so they no longer need to
+finish first.
 
 Before cloud deletion, the server checks the current bound account and queries
-the cloud task. Only cloud status `2` (completed), `-1` (failed), or a reliable
-complete lookup proving absence is accepted. A currently running cloud task,
-unknown status, account change or query failure leaves the local task intact.
+the cloud task. Cloud tasks in any state (including queued `0`, downloading `1`,
+completed `2`, or failed `-1`) are deleted via the 115 offline delete API; a
+reliable complete lookup proving absence is also treated as deleted (for
+record-only cleanup). Account change, query failure, or an uncertain deletion
+response leaves the local task intact.
 Cloud requests and waits for task/account coordination are bounded by a timeout.
 
 Cloud deletion defaults to `del_source_file=0`, preserving downloaded files.
@@ -358,7 +361,7 @@ returns `data.results`, with the same structure for every target:
         "cloud_state": "none",
         "source_file_delete_state": "none",
         "code": 409,
-        "reason": "cloud_task_active",
+        "reason": "cloud_reference_missing",
         "error": "<explanation>"
       }
     ]
@@ -416,9 +419,11 @@ saved confirmation remains known. Interrupted file deletion restores as `unknown
 | `can_delete_source_file` | Whether the source file option is supported for this task and its saved cleanup intent |
 | `source_file_delete_state` | The independent source file deletion outcome |
 
-Computing availability does not query 115. A task may advertise availability
-while its cloud counterpart is still active; the deletion request checks again
-and returns a conflict. Clients must tolerate missing fields when connected to
+Computing availability does not query 115. A task with an accepted cloud
+receipt and valid storage/account binding advertises `can_delete_cloud_record: true`
+even while the local or cloud download is still active; the deletion request
+cancels any active local execution and validates the bound account again before
+querying and deleting on 115. Clients must tolerate missing fields when connected to
 an older backend. Enable source file deletion only when its capability is explicitly
 `true`; keep both deletion options unchecked by default. A prior cleanup that kept
 files cannot be upgraded to deleting them.
@@ -426,7 +431,7 @@ files cannot be upgraded to deleting them.
 
 ## 当前源码全量接口清单
 
-源码摘要：`4c5f707c617dff175cef5a184789a499f0f36a672f30a0b4cfc68b9226f0be14`。共 398 个方法／路径注册项（Gin Any 按一个注册项计），OpenAPI 展开为 470 个标准方法操作。
+源码摘要：`0ec9d2e4e40ffe529d866623d7aa92571f66684e8570f359e4a5e26827d74b74`。共 398 个方法／路径注册项（Gin Any 按一个注册项计），OpenAPI 展开为 470 个标准方法操作。
 
 `Any` 推荐按 POST JSON 调用；OpenAPI 展开其七种可表示的标准方法，额外 CONNECT／TRACE 仅在 Gin Any 中支持。下面的请求结构名称可在后文查找。所有条目均来自当前源码，不含官方文档里未在当前分支注册的路径。
 
@@ -1567,7 +1572,7 @@ type StorageDetails struct {
 
 ### `internal/model.User`
 
-源码：`internal/model/user.go:40`。
+源码：`internal/model/user.go:41`。
 
 ```go
 type User struct {
@@ -2291,7 +2296,7 @@ type CreateMediaScanPathReq struct {
 
 ### `server/handles.DeleteAuthnLogin.DeleteAuthnReq`
 
-源码：`server/handles/webauthn.go:206`。
+源码：`server/handles/webauthn.go:213`。
 
 ```go
 DeleteAuthnReq struct {
@@ -2427,7 +2432,7 @@ type GenerateTorrentReq struct {
 
 ### `server/handles.GetAuthnCredentials.WebAuthnCredentials`
 
-源码：`server/handles/webauthn.go:229`。
+源码：`server/handles/webauthn.go:236`。
 
 ```go
 WebAuthnCredentials struct {
@@ -3320,7 +3325,7 @@ type UpdateSharingReq struct {
 
 ### `server/handles.UserResp`
 
-源码：`server/handles/auth.go:89`。
+源码：`server/handles/auth.go:91`。
 
 ```go
 type UserResp struct {
@@ -3332,7 +3337,7 @@ type UserResp struct {
 
 ### `server/handles.Verify2FAReq`
 
-源码：`server/handles/auth.go:178`。
+源码：`server/handles/auth.go:180`。
 
 ```go
 type Verify2FAReq struct {
@@ -3645,13 +3650,14 @@ common.SuccessResp(c, ext)
 
 ### `server/handles.BeginAuthnLogin`
 
-源码：`server/handles/webauthn.go:21`。
+源码：`server/handles/webauthn.go:22`。
 
 直接参数：query `username`。
 
 ```go
 common.ErrorStrResp(c, "WebAuthn is not enabled", 403)
 common.ErrorResp(c, err, 400)
+common.ErrorUserLookupResp(c, err)
 common.SuccessResp(c, gin.H{
 	"options":	options,
 	"session":	val,
@@ -3661,7 +3667,7 @@ common.SuccessResp(c, gin.H{
 
 ### `server/handles.BeginAuthnRegistration`
 
-源码：`server/handles/webauthn.go:122`。
+源码：`server/handles/webauthn.go:129`。
 
 ```go
 common.ErrorStrResp(c, "WebAuthn is not enabled", 403)
@@ -3896,7 +3902,7 @@ common.SuccessResp(c)
 
 ### `server/handles.CurrentUser`
 
-源码：`server/handles/auth.go:96`。
+源码：`server/handles/auth.go:98`。
 
 ```go
 common.SuccessResp(c, userResp)
@@ -3930,7 +3936,7 @@ common.SuccessResp(c)
 
 ### `server/handles.DeleteAuthnLogin`
 
-源码：`server/handles/webauthn.go:204`。
+源码：`server/handles/webauthn.go:211`。
 
 请求绑定：`ShouldBind` → `server/handles.DeleteAuthnLogin.DeleteAuthnReq`。
 
@@ -4149,13 +4155,14 @@ c.Header("Content-Type", "application/zip")
 
 ### `server/handles.FinishAuthnLogin`
 
-源码：`server/handles/webauthn.go:62`。
+源码：`server/handles/webauthn.go:65`。
 
 直接参数：header `session`; query `username`。
 
 ```go
 common.ErrorStrResp(c, "WebAuthn is not enabled", 403)
 common.ErrorResp(c, err, 400)
+common.ErrorUserLookupResp(c, err)
 common.ErrorResp(c, err, 400, true)
 common.SuccessResp(c, gin.H{"token": token})
 ```
@@ -4163,7 +4170,7 @@ common.SuccessResp(c, gin.H{"token": token})
 
 ### `server/handles.FinishAuthnRegistration`
 
-源码：`server/handles/webauthn.go:158`。
+源码：`server/handles/webauthn.go:165`。
 
 直接参数：header `Session`。
 
@@ -4644,7 +4651,7 @@ common.SuccessResp(c, gin.H{
 
 ### `server/handles.Generate2FA`
 
-源码：`server/handles/auth.go:149`。
+源码：`server/handles/auth.go:151`。
 
 ```go
 common.ErrorStrResp(c, model.GuestCannotGenerate2FA, 403)
@@ -4720,7 +4727,7 @@ common.SuccessResp(c, gin.H{
 
 ### `server/handles.GetAuthnCredentials`
 
-源码：`server/handles/webauthn.go:228`。
+源码：`server/handles/webauthn.go:235`。
 
 ```go
 common.SuccessResp(c, res)
@@ -5263,7 +5270,7 @@ common.SuccessResp(c)
 
 ### `server/handles.LogOut`
 
-源码：`server/handles/auth.go:206`。
+源码：`server/handles/auth.go:208`。
 
 直接参数：header `Authorization`。
 
@@ -5301,16 +5308,18 @@ common.ErrorResp(c, err, 400)
 
 ### `server/handles.LoginLdap`
 
-源码：`server/handles/ldap_login.go:13`。
+源码：`server/handles/ldap_login.go:16`。
 
 请求绑定：`ShouldBind` → `server/handles.LoginReq`。
 
 ```go
 common.ErrorResp(c, err, 400)
 common.ErrorStrResp(c, "ldap is not enabled", 403)
+common.ErrorStrResp(c, model.TooManyAttempts, 429)
+common.ErrorUserLookupResp(c, err)
 common.ErrorStrResp(c, "login via ldap is not allowed", 403)
-common.ErrorStrResp(c, "Too many unsuccessful sign-in attempts have been made using an incorrect username or password, Try again later.", 429)
-common.ErrorResp(c, err, 500)
+common.ErrorStrResp(c, model.InvalidUsernameOrPassword, 400)
+common.ErrorStrResp(c, "failed to register ldap user", 400)
 common.ErrorResp(c, err, 400, true)
 common.SuccessResp(c, gin.H{"token": token})
 ```
@@ -5515,14 +5524,14 @@ common.SuccessResp(c, resp)
 
 ### `server/handles.PlaybackProxyURL`
 
-源码：`server/handles/media_gate.go:231`。
+源码：`server/handles/media_gate.go:234`。
 
 本地后续调用：`server/handles.SignedProxyURLWithBase`。
 
 
 ### `server/handles.PlaybackStreamURL`
 
-源码：`server/handles/media_gate.go:226`。
+源码：`server/handles/media_gate.go:229`。
 
 本地后续调用：`server/handles.SignedStreamURLWithBase`。
 
@@ -6166,12 +6175,12 @@ common.SuccessResp(c, FsListResp{
 
 ### `server/handles.SignedProxyURLWithBase`
 
-源码：`server/handles/media_gate.go:208`。
+源码：`server/handles/media_gate.go:211`。
 
 
 ### `server/handles.SignedStreamURLWithBase`
 
-源码：`server/handles/media_gate.go:197`。
+源码：`server/handles/media_gate.go:200`。
 
 
 ### `server/handles.StartManualScan`
@@ -6319,7 +6328,7 @@ common.ErrorStrResp(c, "too many concurrent transcode requests", 429)
 
 ### `server/handles.UpdateCurrent`
 
-源码：`server/handles/auth.go:108`。
+源码：`server/handles/auth.go:110`。
 
 请求绑定：`ShouldBind` → `internal/model.User`。
 
@@ -6572,7 +6581,7 @@ common.SuccessResp(c, gin.H{
 
 ### `server/handles.Verify2FA`
 
-源码：`server/handles/auth.go:183`。
+源码：`server/handles/auth.go:185`。
 
 请求绑定：`ShouldBind` → `server/handles.Verify2FAReq`。
 
@@ -7148,6 +7157,7 @@ common.SuccessResp(c, common.PageResp{
 
 ```go
 common.ErrorStrResp(c, model.TooManyAttempts, 429)
+common.ErrorUserLookupResp(c, err)
 common.ErrorStrResp(c, model.InvalidUsernameOrPassword, 401)
 common.ErrorStrResp(c, model.Invalid2FACode, 402)
 common.ErrorResp(c, err, 500, true)

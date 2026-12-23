@@ -125,7 +125,7 @@ func TestDownload115SourceDeletionPersistenceFailuresKeepEvidence(t *testing.T) 
 				}
 				if phase == "rollback" {
 					client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) {
-						return &Open115TaskStatus{State: 1}, nil
+						return nil, errors.New("query unavailable")
 					}
 				}
 			case "tombstone":
@@ -173,11 +173,11 @@ func TestDownload115SourceDeletionPersistenceFailuresKeepEvidence(t *testing.T) 
 func TestDownload115SourceDeletionReleasesUnusedIntent(t *testing.T) {
 	download, store, client := newCloudDelete115TestTask(t, "task")
 	client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) {
-		return &Open115TaskStatus{State: 1}, nil
+		return nil, errors.New("query unavailable")
 	}
 	result, err := download.DeleteCloudRecord(context.Background(), true)
 	snapshot := decodeDownload115Snapshot(t, store.snapshot())
-	if !errors.Is(err, ErrTaskConflict) || result.CloudState != CloudDeleteNone ||
+	if err == nil || result.CloudState != CloudDeleteNone ||
 		result.SourceFileDeleteState != SourceFileDeleteNone || snapshot.DeleteSourceFile ||
 		snapshot.SourceFileDeleteState != SourceFileDeleteNone {
 		t.Fatalf("unused file intent was not durably rolled back: %+v, %+v, %v", result, snapshot, err)

@@ -305,16 +305,28 @@ func Test115CloudDeleteSingleResults(t *testing.T) {
 			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
 				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) { return nil, nil }
 			}},
-		{name: "cloud active", state: tache.StateSucceeded, code: 409, cloudState: "none", lookups: 1,
+		{name: "cloud downloading", state: tache.StateSucceeded, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
 			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
 				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
-					return &tool.Open115TaskStatus{State: 1}, nil
+					return &tool.Open115TaskStatus{State: 1, Status: tool.Status{Progress: 69.2703}}, nil
 				}
 			}},
-		{name: "cloud state unrecognized", state: tache.StateSucceeded, code: 409, cloudState: "none", lookups: 1,
+		{name: "local failed while cloud downloading", state: tache.StateFailed, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
 			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
 				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
-					return &tool.Open115TaskStatus{State: 99}, nil
+					return &tool.Open115TaskStatus{State: 1, Status: tool.Status{Progress: 69.2703}}, nil
+				}
+			}},
+		{name: "local running while cloud downloading", state: tache.StateRunning, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
+			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
+				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
+					return &tool.Open115TaskStatus{State: 1, Status: tool.Status{Progress: 69.2703}}, nil
+				}
+			}},
+		{name: "local pending while cloud queued", state: tache.StatePending, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
+			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
+				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
+					return &tool.Open115TaskStatus{State: 0}, nil
 				}
 			}},
 		{name: "lookup failed", state: tache.StateFailed, code: 500, cloudState: "none", lookups: 1,
@@ -325,7 +337,6 @@ func Test115CloudDeleteSingleResults(t *testing.T) {
 			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
 				fake.delete = func(tool.Open115Reference) error { return context.DeadlineExceeded }
 			}},
-		{name: "local task pending", state: tache.StatePending, code: 409, cloudState: "none"},
 		{name: "receipt missing", state: tache.StateFailed, submission: tool.SubmissionUnknown, code: 409, cloudState: "none"},
 		{name: "account changed", state: tache.StateSucceeded, code: 409, cloudState: "none",
 			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
@@ -341,6 +352,10 @@ func Test115CloudDeleteSingleResults(t *testing.T) {
 				submission = tool.SubmissionAccepted
 			}
 			manager, ids := restoreCloudDeleteFixtures(t, task115Fixture{owner, test.state, submission})
+			downloadTask, _ := manager.GetByID(ids[0])
+			if test.state == tache.StateRunning {
+				downloadTask.SetState(tache.StateRunning)
+			}
 			fake := installCloudDeleteTestTool(t)
 			if test.configure != nil {
 				test.configure(t, fake)
@@ -353,6 +368,9 @@ func Test115CloudDeleteSingleResults(t *testing.T) {
 			}
 			response := request115Task(t, task115Router(manager), owner, http.MethodPost,
 				cloudDeleteRequestPath("delete", ids[0], "delete_cloud_record=true"), "")
+			if (test.state == tache.StateRunning || test.state == tache.StatePending) && downloadTask.Ctx().Err() == nil {
+				t.Errorf("active local task %s was not canceled during cloud deletion", ids[0])
+			}
 			result := decodeCloudDeleteResult(t, response)
 			if response.Code != test.code || result.Code != test.code || result.TaskID != ids[0] || result.LocalDeleted != test.deleted || result.CloudState != test.cloudState {
 				t.Fatalf("response = %#v, data = %#v", response, result)
@@ -379,9 +397,16 @@ func Test115CloudDeleteBatchPartialSuccessAndDuplicates(t *testing.T) {
 	manager, ids := restoreCloudDeleteFixtures(t,
 		task115Fixture{owner, tache.StateSucceeded, tool.SubmissionAccepted},
 		task115Fixture{owner, tache.StateFailed, tool.SubmissionAccepted},
-		task115Fixture{owner, tache.StatePending, tool.SubmissionAccepted},
-		task115Fixture{other, tache.StateSucceeded, tool.SubmissionAccepted})
+		task115Fixture{owner, tache.StateFailed, tool.SubmissionUnknown},
+		task115Fixture{other, tache.StateSucceeded, tool.SubmissionAccepted},
+		task115Fixture{owner, tache.StatePending, tool.SubmissionAccepted})
 	fake := installCloudDeleteTestTool(t)
+	fake.lookup = func(reference tool.Open115Reference) (*tool.Open115TaskStatus, error) {
+		if reference.InfoHash == "Cloud-ReCeIpT:+/="+ids[4] {
+			return &tool.Open115TaskStatus{State: 1, Status: tool.Status{Progress: 69.2703}}, nil
+		}
+		return &tool.Open115TaskStatus{State: 2}, nil
+	}
 	fake.delete = func(reference tool.Open115Reference) error {
 		if reference.InfoHash == "Cloud-ReCeIpT:+/="+ids[1] {
 			return errors.New("cloud request failed: access_token=private-value")
@@ -394,34 +419,35 @@ func Test115CloudDeleteBatchPartialSuccessAndDuplicates(t *testing.T) {
 	ordinary := &tool.DownloadTask{TaskExtension: task.TaskExtension{Creator: owner}, Toolname: "115 Cloud"}
 	ordinary.SetState(tache.StateSucceeded)
 	manager.Add(ordinary)
-	requested := []string{ids[0], ids[1], ids[2], ids[3], "missing-task", ordinary.GetID(), ids[0], ids[1]}
+	requested := []string{ids[0], ids[1], ids[2], ids[3], "missing-task", ordinary.GetID(), ids[4], ids[0], ids[1]}
 	response := request115Task(t, task115Router(manager), owner, http.MethodPost,
 		"/delete_some?delete_cloud_record=true&delete_source_file=true", cloudDeleteIDsBody(t, requested...))
 	results := decodeCloudDeleteBatch(t, response)
 	if len(results) != len(requested) || strings.Contains(string(response.Data), "private-value") || strings.Contains(string(response.Data), "Cloud-ReCeIpT") {
 		t.Fatalf("unexpected batch results: %s", response.Data)
 	}
-	wantCodes := []int{200, 500, 409, 404, 404, 409, 200, 500}
-	wantFiles := []string{"deleted", "unknown", "none", "none", "none", "none", "deleted", "unknown"}
+	wantCodes := []int{200, 500, 409, 404, 404, 409, 200, 200, 500}
+	wantFiles := []string{"deleted", "unknown", "none", "none", "none", "none", "deleted", "deleted", "unknown"}
 	for index, result := range results {
 		if result.TaskID != requested[index] || result.Code != wantCodes[index] ||
 			result.LocalDeleted != (wantCodes[index] == 200) || result.SourceFileDeleteState != wantFiles[index] {
 			t.Errorf("result %d = %#v, want code %d", index, result, wantCodes[index])
 		}
 	}
-	if !reflect.DeepEqual(results[0], results[6]) || !reflect.DeepEqual(results[1], results[7]) || len(fake.lookups) != 2 || len(fake.deletions) != 2 {
+	if !reflect.DeepEqual(results[0], results[7]) || !reflect.DeepEqual(results[1], results[8]) || len(fake.lookups) != 3 || len(fake.deletions) != 3 {
 		t.Errorf("duplicate IDs repeated an operation: results=%#v, lookups=%d, deletions=%d", results, len(fake.lookups), len(fake.deletions))
 	}
-	if !reflect.DeepEqual(fake.deleteSourceFiles, []bool{true, true}) {
+	if !reflect.DeepEqual(fake.deleteSourceFiles, []bool{true, true, true}) {
 		t.Fatalf("mixed batch lost file deletion options: %v", fake.deleteSourceFiles)
 	}
-	if results[3].Reason != "task_not_found" || results[4].Reason != "task_not_found" || results[5].Reason != "unsupported_tool" {
+	if results[2].Reason != "cloud_reference_missing" || results[3].Reason != "task_not_found" || results[4].Reason != "task_not_found" || results[5].Reason != "unsupported_tool" {
 		t.Errorf("unexpected failure categories: %#v", results)
 	}
 	assertCloudDeletePersistence(t, manager, ids[0], true, "deleted")
 	assertCloudDeletePersistence(t, manager, ids[1], false, "unknown")
 	assertCloudDeletePersistence(t, manager, ids[2], false, "none")
 	assertCloudDeletePersistence(t, manager, ids[3], false, "none")
+	assertCloudDeletePersistence(t, manager, ids[4], true, "deleted")
 	if _, exists := manager.GetByID(ordinary.GetID()); !exists {
 		t.Fatal("unsupported task silently fell back to local removal")
 	}

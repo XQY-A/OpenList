@@ -123,6 +123,43 @@ func Test115TaskMetadataInfoAndLists(t *testing.T) {
 	}
 }
 
+func Test115TaskInfoAllowsActiveCloudDelete(t *testing.T) {
+	owner := new115TaskUser(t)
+	manager, ids := restoreCloudDeleteFixtures(t,
+		task115Fixture{owner, tache.StatePending, tool.SubmissionAccepted},
+		task115Fixture{owner, tache.StatePending, tool.SubmissionPending},
+	)
+	_ = installCloudDeleteTestTool(t)
+	router := task115Router(manager)
+
+	acceptedTask, _ := manager.GetByID(ids[0])
+	acceptedTask.SetState(tache.StateRunning)
+
+	res := request115Task(t, router, owner, http.MethodPost, "/info?tid="+ids[0], "")
+	if res.Code != 200 {
+		t.Fatalf("info response = %#v", res)
+	}
+	var activeInfo TaskInfo
+	if err := json.Unmarshal(res.Data, &activeInfo); err != nil {
+		t.Fatal(err)
+	}
+	if !activeInfo.CanDeleteCloudRecord || activeInfo.CloudDeleteUnavailableReason != "" {
+		t.Fatalf("active accepted task info = %+v, want can_delete_cloud_record=true and empty reason", activeInfo)
+	}
+
+	resPending := request115Task(t, router, owner, http.MethodPost, "/info?tid="+ids[1], "")
+	if resPending.Code != 200 {
+		t.Fatalf("pending info response = %#v", resPending)
+	}
+	var pendingInfo TaskInfo
+	if err := json.Unmarshal(resPending.Data, &pendingInfo); err != nil {
+		t.Fatal(err)
+	}
+	if pendingInfo.CanDeleteCloudRecord || pendingInfo.CloudDeleteUnavailableReason != "cloud_reference_missing" {
+		t.Fatalf("unsubmitted task info = %+v, want can_delete_cloud_record=false and cloud_reference_missing", pendingInfo)
+	}
+}
+
 func TestOtherDownloadTaskInfoKeepsResponseShape(t *testing.T) {
 	owner := new115TaskUser(t)
 	manager := &observed115TaskManager{Manager: tache.NewManager[*tool.DownloadTask](tache.WithRunning(false), tache.WithWorks(0))}
