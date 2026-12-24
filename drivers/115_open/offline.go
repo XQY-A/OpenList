@@ -335,13 +335,18 @@ func (d *Open115) GetOfflineTaskForAccount(ctx context.Context, accountID, infoH
 	return findOfflineTask(ctx, infoHash, d.offlineListPage)
 }
 
+// findOfflineTask searches both ends of the paginated list instead of walking
+// forward only. 115 keeps newly added tasks at the end of the list while each
+// page costs one rate-limited request; recent tasks are found in two requests
+// even on accounts with dozens of pages. Complete absence still requires
+// visiting every page.
 func findOfflineTask(ctx context.Context, infoHash string, listPage func(context.Context, int64) (*OfflineTaskListResp, error)) (*OfflineTask, error) {
 	if strings.TrimSpace(infoHash) == "" {
 		return nil, errors.New("offline task hash is required")
 	}
 	seen := make(map[string]struct{})
 	var count, pageCount int
-	for page := 1; ; page++ {
+	query := func(page int) (*OfflineTask, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -354,16 +359,16 @@ func findOfflineTask(ctx context.Context, infoHash string, listPage func(context
 		}
 		if page == 1 {
 			count, pageCount = resp.Count, resp.PageCount
+			if count == 0 {
+				if pageCount <= 1 && len(resp.Tasks) == 0 {
+					return nil, nil
+				}
+				return nil, errors.New("115 Open returned inconsistent empty offline pagination")
+			}
 		} else if resp.Count != count || resp.PageCount != pageCount {
 			return nil, errors.New("115 Open offline list changed during pagination; retry the query")
 		}
-		if count == 0 {
-			if page == 1 && pageCount <= 1 && len(resp.Tasks) == 0 {
-				return nil, nil
-			}
-			return nil, errors.New("115 Open returned inconsistent empty offline pagination")
-		}
-		if pageCount < page || pageCount > count || len(resp.Tasks) == 0 {
+		if pageCount < 1 || pageCount < page || pageCount > count || len(resp.Tasks) == 0 {
 			return nil, fmt.Errorf("115 Open returned incomplete offline pagination at page %d", page)
 		}
 		var found *OfflineTask
@@ -379,14 +384,36 @@ func findOfflineTask(ctx context.Context, infoHash string, listPage func(context
 				found = &item
 			}
 		}
-		if len(seen) > count || (page == pageCount && len(seen) != count) {
+		if len(seen) > count {
 			return nil, errors.New("115 Open offline task count does not match its pages")
+		}
+		return found, nil
+	}
+	found, err := query(1)
+	if err != nil || found != nil {
+		return found, err
+	}
+	high, low := pageCount, 2
+	takeHigh := true
+	for low <= high {
+		page := low
+		if takeHigh {
+			page = high
+			high--
+		} else {
+			low++
+		}
+		takeHigh = !takeHigh
+		found, err = query(page)
+		if err != nil {
+			return nil, err
 		}
 		if found != nil {
 			return found, nil
 		}
-		if page == pageCount {
-			return nil, nil
-		}
 	}
+	if count > 0 && len(seen) != count {
+		return nil, errors.New("115 Open offline task count does not match its pages")
+	}
+	return nil, nil
 }

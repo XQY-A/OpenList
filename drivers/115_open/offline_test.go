@@ -271,7 +271,7 @@ func TestGetOfflineTaskSendsPageQuery(t *testing.T) {
 	if err != nil || got == nil || got.InfoHash != "wanted" || got.Status != 2 || got.Size != 123 {
 		t.Fatalf("lookup = %+v, error = %v", got, err)
 	}
-	if !reflect.DeepEqual(pages, []int{1, 2, 3}) {
+	if !reflect.DeepEqual(pages, []int{1, 3}) {
 		t.Fatalf("queried pages = %v", pages)
 	}
 }
@@ -410,6 +410,31 @@ func TestFindOfflineTaskRequiresCompletePages(t *testing.T) {
 				t.Fatalf("only queried %d of %d expected pages", calls, len(tt.pages))
 			}
 		})
+	}
+}
+
+func TestFindOfflineTaskFindsRecentTaskWithoutFullScan(t *testing.T) {
+	const pages = 31
+	list := make([]*OfflineTaskListResp, pages)
+	for i := range list {
+		page := i + 1
+		hash := fmt.Sprintf("old-%02d", page)
+		if page == pages {
+			hash = "wanted"
+		}
+		list[i] = &OfflineTaskListResp{Page: page, PageCount: pages, Count: pages,
+			Tasks: []OfflineTask{{InfoHash: hash}}}
+	}
+	var queried []int64
+	found, err := findOfflineTask(context.Background(), "wanted", func(_ context.Context, page int64) (*OfflineTaskListResp, error) {
+		queried = append(queried, page)
+		return list[page-1], nil
+	})
+	if err != nil || found == nil || found.InfoHash != "wanted" {
+		t.Fatalf("last-page task = %+v, error = %v", found, err)
+	}
+	if !reflect.DeepEqual(queried, []int64{1, pages}) {
+		t.Fatalf("recent task scanned pages in unexpected order: %v", queried)
 	}
 }
 
