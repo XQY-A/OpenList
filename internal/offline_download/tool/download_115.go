@@ -33,6 +33,7 @@ const (
 type download115Snapshot struct {
 	URL                   string       `json:"url"`
 	CloudName             string       `json:"cloud_name,omitempty"`
+	CloudAddTime          int64        `json:"cloud_add_time,omitempty"`
 	DeleteSourceFile      bool         `json:"delete_source_file,omitempty"`
 	SourceFileDeleteState string       `json:"source_file_delete_state,omitempty"`
 	DstDirPath            string       `json:"dst_dir_path"`
@@ -77,7 +78,7 @@ func (t *DownloadTask) store115() offline115Store {
 
 func (t *DownloadTask) snapshot115Locked() download115Snapshot {
 	snapshot := download115Snapshot{
-		URL: t.Url, CloudName: t.cloudName, DstDirPath: t.DstDirPath, TempDir: t.TempDir,
+		URL: t.Url, CloudName: t.cloudName, CloudAddTime: t.cloudAddTime, DstDirPath: t.DstDirPath, TempDir: t.TempDir,
 		DeleteSourceFile: t.deleteSourceFile, SourceFileDeleteState: t.sourceFileDeleteState,
 		DeletePolicy: t.DeletePolicy, APIURL: t.ApiUrl,
 		State: t.Base.GetState(), Status: t.Status,
@@ -172,6 +173,23 @@ func (t *DownloadTask) Open115Reference() Open115Reference {
 		return Open115Reference{}
 	}
 	return Open115Reference{t.open115.StorageID, t.open115.AccountID, t.open115.InfoHash}
+}
+
+// Open115LookupTime returns the best known cloud submission timestamp for
+// narrowing paginated 115 offline list lookups.
+func (t *DownloadTask) Open115LookupTime() time.Time {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.cloudAddTime > 0 {
+		return time.Unix(t.cloudAddTime, 0)
+	}
+	if t.open115 == nil {
+		return time.Time{}
+	}
+	if t.open115.AcceptedAt != nil && !t.open115.AcceptedAt.IsZero() {
+		return *t.open115.AcceptedAt
+	}
+	return t.open115.CreatedAt
 }
 
 func (t *DownloadTask) Open115SubmissionState() string {
@@ -276,7 +294,7 @@ func (t *DownloadTask) RetryWith(enqueue func(*DownloadTask)) error {
 		Url: t.Url, DstDirPath: t.DstDirPath, TempDir: t.TempDir,
 		DeletePolicy: t.DeletePolicy, Toolname: t.Toolname, tool: t.tool,
 		GID: record.InfoHash, open115: &record, open115Store: t.open115Store,
-		operationMu: t.operationMu, cloudName: t.cloudName,
+		operationMu: t.operationMu, cloudName: t.cloudName, cloudAddTime: t.cloudAddTime,
 	}
 	t.mu.RUnlock()
 	if err := next.save115(); err != nil {
@@ -474,7 +492,7 @@ func (t *DownloadTask) run115() error {
 			cancel()
 			return errors.Join(t.Ctx().Err(), err)
 		}
-		ctx, cancel := context.WithTimeout(t.Ctx(), open115Timeout)
+		ctx, cancel := context.WithTimeout(WithOpen115LookupAddedAt(t.Ctx(), t.Open115LookupTime()), open115Timeout)
 		unlock := lock115Account(reference.AccountID)
 		status, err := client.Lookup(ctx, reference)
 		unlock()
@@ -494,6 +512,9 @@ func (t *DownloadTask) run115() error {
 			t.Status = fmt.Sprintf("[%s]: %s", Open115Name, status.Status.Status)
 			if name := strings.TrimSpace(status.Name); name != "" {
 				t.cloudName = name
+			}
+			if status.AddTime > 0 {
+				t.cloudAddTime = status.AddTime
 			}
 			t.mu.Unlock()
 			if err := t.save115(); err != nil {

@@ -168,13 +168,14 @@ func (o *Open115) Lookup(ctx context.Context, reference tool.Open115Reference) (
 	if err != nil {
 		return nil, err
 	}
-	cloudTask, err := storage.GetOfflineTaskForAccount(ctx, reference.AccountID, reference.InfoHash)
+	cloudTask, err := storage.GetOfflineTaskForAccount(ctx, reference.AccountID, reference.InfoHash, tool.Open115LookupAddedAt(ctx))
 	if err != nil || cloudTask == nil {
 		return nil, offlineReferenceError(err)
 	}
 	status := &tool.Open115TaskStatus{
-		State: cloudTask.Status,
-		Name:  cloudTask.Name,
+		State:   cloudTask.Status,
+		Name:    cloudTask.Name,
+		AddTime: cloudTask.AddTime,
 		Status: tool.Status{
 			Progress: float64(cloudTask.PercentDone), TotalBytes: cloudTask.Size,
 			Status: cloudTask.GetStatus(), Completed: cloudTask.IsDone(),
@@ -193,7 +194,7 @@ func (o *Open115) Remove(task *tool.DownloadTask) error {
 }
 
 func (o *Open115) Status(task *tool.DownloadTask) (*tool.Status, error) {
-	ctx, cancel := context.WithTimeout(task.Ctx(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(tool.WithOpen115LookupAddedAt(task.Ctx(), task.Open115LookupTime()), 30*time.Second)
 	defer cancel()
 	status, err := o.Lookup(ctx, task.Open115Reference())
 	if err != nil {

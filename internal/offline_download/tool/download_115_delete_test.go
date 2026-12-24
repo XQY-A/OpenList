@@ -547,3 +547,29 @@ func TestDownload115CloudDeletionTimeoutBudget(t *testing.T) {
 		t.Fatalf("reconciliation lookup deadline = %s, want (%s, %s]", lookupRemaining, open115Timeout, open115DeleteReconcileTimeout)
 	}
 }
+
+func TestDownload115CloudDeletionPassesLookupAddedAtHint(t *testing.T) {
+	download, _, client := newCloudDelete115TestTask(t, "lookup-hint")
+	wantAddedAt := download.Open115LookupTime().Unix()
+	if wantAddedAt <= 0 {
+		t.Fatalf("expected positive lookup timestamp, got %d", wantAddedAt)
+	}
+	client.delete = func(context.Context, Open115Reference) error {
+		return errors.New("simulated transport failure")
+	}
+	var gotAddedAt int64
+	client.lookup = func(ctx context.Context, _ Open115Reference) (*Open115TaskStatus, error) {
+		gotAddedAt = Open115LookupAddedAt(ctx)
+		return nil, nil
+	}
+	if _, err := download.DeleteCloudRecord(context.Background(), false); err == nil {
+		t.Fatal("first attempt unexpectedly succeeded")
+	}
+	result, err := download.DeleteCloudRecord(context.Background(), false)
+	if err != nil || !result.LocalDeleted {
+		t.Fatalf("reconciliation failed: %+v, %v", result, err)
+	}
+	if gotAddedAt != wantAddedAt {
+		t.Fatalf("lookup hint = %d, want %d", gotAddedAt, wantAddedAt)
+	}
+}

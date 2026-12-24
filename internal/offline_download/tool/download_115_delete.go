@@ -300,7 +300,7 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 			fileState = SourceFileDeleteDeleted
 		}
 	} else {
-		status, err := client.Lookup(ctx, reference)
+		status, err := client.Lookup(WithOpen115LookupAddedAt(ctx, t.Open115LookupTime()), reference)
 		if err != nil {
 			return t.cloudDeleteResult(), cloudDeleteRequestError("cloud_query_failed", err)
 		}

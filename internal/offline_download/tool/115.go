@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 const Open115Name = "115 Open"
@@ -23,8 +24,28 @@ type Open115Submission struct {
 
 type Open115TaskStatus struct {
 	Status
-	State int
-	Name  string
+	State   int
+	Name    string
+	AddTime int64
+}
+
+type open115LookupAddedAtKey struct{}
+
+// WithOpen115LookupAddedAt attaches a Unix timestamp hint for read-only 115
+// offline pagination lookups without altering task identity references.
+func WithOpen115LookupAddedAt(ctx context.Context, addedAt time.Time) context.Context {
+	if addedAt.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, open115LookupAddedAtKey{}, addedAt.Unix())
+}
+
+// Open115LookupAddedAt returns the Unix timestamp lookup hint from ctx, or 0.
+func Open115LookupAddedAt(ctx context.Context) int64 {
+	if v, ok := ctx.Value(open115LookupAddedAtKey{}).(int64); ok && v > 0 {
+		return v
+	}
+	return 0
 }
 
 // Open115Tool separates preparation from submission so the binding and the

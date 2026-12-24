@@ -438,6 +438,124 @@ func TestFindOfflineTaskFindsRecentTaskWithoutFullScan(t *testing.T) {
 	}
 }
 
+func makeTimedOfflinePages(pages int, ascending bool, baseTime, step int64) []*OfflineTaskListResp {
+	list := make([]*OfflineTaskListResp, pages)
+	for i := range pages {
+		page := i + 1
+		pos := i
+		if !ascending {
+			pos = pages - 1 - i
+		}
+		t0 := baseTime + int64(pos*2)*step
+		t1 := baseTime + int64(pos*2+1)*step
+		list[i] = &OfflineTaskListResp{
+			Page: page, PageCount: pages, Count: pages * 2,
+			Tasks: []OfflineTask{
+				{InfoHash: fmt.Sprintf("hash-%03d-a", page), AddTime: t0},
+				{InfoHash: fmt.Sprintf("hash-%03d-b", page), AddTime: t1},
+			},
+		}
+	}
+	return list
+}
+
+func TestFindOfflineTaskPrunesAbsentRecentTaskByAddTime(t *testing.T) {
+	const (
+		pages    = 200
+		baseTime = 1_700_000_000
+		step     = 2 * 24 * 60 * 60 // 2 days per task so each page spans >24h
+	)
+	for _, tc := range []struct {
+		name      string
+		ascending bool
+		wantPages []int64
+	}{
+		{name: "ascending", ascending: true, wantPages: []int64{1, pages, pages - 1}},
+		{name: "descending", ascending: false, wantPages: []int64{1, pages, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := makeTimedOfflinePages(pages, tc.ascending, baseTime, step)
+			newestTime := baseTime + int64(pages*2)*step
+			var queried []int64
+			found, err := findOfflineTask(context.Background(), "deleted-recent", func(_ context.Context, page int64) (*OfflineTaskListResp, error) {
+				queried = append(queried, page)
+				return list[page-1], nil
+			}, newestTime)
+			if err != nil || found != nil {
+				t.Fatalf("absent recent task = %+v, error = %v", found, err)
+			}
+			if !reflect.DeepEqual(queried, tc.wantPages) {
+				t.Fatalf("queried pages = %v, want %v", queried, tc.wantPages)
+			}
+		})
+	}
+}
+
+func TestFindOfflineTaskBinarySearchesMiddlePageByAddTime(t *testing.T) {
+	const (
+		pages    = 200
+		baseTime = 1_700_000_000
+		step     = 2 * 24 * 60 * 60
+	)
+	for _, ascending := range []bool{true, false} {
+		name := "ascending"
+		if !ascending {
+			name = "descending"
+		}
+		t.Run(name+"/present", func(t *testing.T) {
+			list := makeTimedOfflinePages(pages, ascending, baseTime, step)
+			targetPage := 117
+			target := list[targetPage-1].Tasks[0]
+			var queried int
+			found, err := findOfflineTask(context.Background(), target.InfoHash, func(_ context.Context, page int64) (*OfflineTaskListResp, error) {
+				queried++
+				return list[page-1], nil
+			}, target.AddTime+3600)
+			if err != nil || found == nil || found.InfoHash != target.InfoHash {
+				t.Fatalf("middle task = %+v, error = %v", found, err)
+			}
+			if queried > 16 {
+				t.Fatalf("binary search queried %d pages on %d-page list", queried, pages)
+			}
+		})
+		t.Run(name+"/absent", func(t *testing.T) {
+			list := makeTimedOfflinePages(pages, ascending, baseTime, step)
+			targetTime := list[116].Tasks[0].AddTime
+			var queried int
+			found, err := findOfflineTask(context.Background(), "deleted-middle", func(_ context.Context, page int64) (*OfflineTaskListResp, error) {
+				queried++
+				return list[page-1], nil
+			}, targetTime)
+			if err != nil || found != nil {
+				t.Fatalf("absent middle task = %+v, error = %v", found, err)
+			}
+			if queried > 16 {
+				t.Fatalf("absent binary search queried %d pages on %d-page list", queried, pages)
+			}
+		})
+	}
+}
+
+func TestFindOfflineTaskFallsBackToFullScanWhenAddTimeUnordered(t *testing.T) {
+	const (
+		pages    = 12
+		baseTime = 1_700_000_000
+		step     = 2 * 24 * 60 * 60
+	)
+	list := makeTimedOfflinePages(pages, true, baseTime, step)
+	// Break monotonicity on page 11 and place the target on page 5 outside the
+	// recent time window; the search must detect the disorder and still find it.
+	list[10].Tasks[0].AddTime = baseTime + int64(pages*4)*step
+	list[4].Tasks[1].InfoHash = "out-of-order-target"
+	newestTime := baseTime + int64(pages*2)*step
+	found, err := findOfflineTask(context.Background(), "out-of-order-target", func(_ context.Context, page int64) (*OfflineTaskListResp, error) {
+		return list[page-1], nil
+	}, newestTime)
+	if err != nil || found == nil || found.InfoHash != "out-of-order-target" {
+		t.Fatalf("unordered fallback lost target: found=%+v err=%v", found, err)
+	}
+}
+
 func TestFindOfflineTaskDoesNotTurnQueryFailureIntoAbsence(t *testing.T) {
 	queryErr := errors.New("page unavailable")
 	_, err := findOfflineTask(context.Background(), "wanted", func(_ context.Context, p int64) (*OfflineTaskListResp, error) {

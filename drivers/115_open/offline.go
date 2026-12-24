@@ -318,13 +318,22 @@ func (d *Open115) offlineListPage(ctx context.Context, page int64) (*OfflineTask
 	return &resp, nil
 }
 
-// GetOfflineTask returns nil only after a complete, consistent list proves the
-// hash is absent. A changed or malformed page must not authorize cloud cleanup.
+const (
+	// offlineAddTimeWindow tolerates clock skew, queueing delay, and page
+	// boundary ties while pruning out-of-range pages on large 115 lists.
+	offlineAddTimeWindow int64 = 24 * 60 * 60
+	// offlineAddTimeSkew permits minor multi-node clock skew across adjacent
+	// pages without mistaking it for an unsorted list.
+	offlineAddTimeSkew int64 = 60
+)
+
+// GetOfflineTask returns nil only after a consistent list check proves the hash
+// is absent. A changed or malformed page must not authorize cloud cleanup.
 func (d *Open115) GetOfflineTask(ctx context.Context, infoHash string) (*OfflineTask, error) {
 	return d.GetOfflineTaskForAccount(ctx, d.AccountID(), infoHash)
 }
 
-func (d *Open115) GetOfflineTaskForAccount(ctx context.Context, accountID, infoHash string) (*OfflineTask, error) {
+func (d *Open115) GetOfflineTaskForAccount(ctx context.Context, accountID, infoHash string, addedAt ...int64) (*OfflineTask, error) {
 	if err := d.offlineMu.RLock(ctx); err != nil {
 		return nil, err
 	}
@@ -332,68 +341,216 @@ func (d *Open115) GetOfflineTaskForAccount(ctx context.Context, accountID, infoH
 	if err := d.checkOfflineAccount(accountID); err != nil {
 		return nil, err
 	}
-	return findOfflineTask(ctx, infoHash, d.offlineListPage)
+	return findOfflineTask(ctx, infoHash, d.offlineListPage, addedAt...)
 }
 
-// findOfflineTask searches both ends of the paginated list instead of walking
-// forward only. 115 keeps newly added tasks at the end of the list while each
-// page costs one rate-limited request; recent tasks are found in two requests
-// even on accounts with dozens of pages. Complete absence still requires
-// visiting every page.
-func findOfflineTask(ctx context.Context, infoHash string, listPage func(context.Context, int64) (*OfflineTaskListResp, error)) (*OfflineTask, error) {
-	if strings.TrimSpace(infoHash) == "" {
-		return nil, errors.New("offline task hash is required")
+type offlinePageBounds struct {
+	minAddTime int64
+	maxAddTime int64
+	hasAddTime bool
+}
+
+type offlinePageSearcher struct {
+	ctx       context.Context
+	infoHash  string
+	listPage  func(context.Context, int64) (*OfflineTaskListResp, error)
+	seen      map[string]struct{}
+	visited   map[int]offlinePageBounds
+	count     int
+	pageCount int
+}
+
+func (s *offlinePageSearcher) query(page int) (*OfflineTask, error) {
+	if _, ok := s.visited[page]; ok {
+		return nil, nil
 	}
-	seen := make(map[string]struct{})
-	var count, pageCount int
-	query := func(page int) (*OfflineTask, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		resp, err := listPage(ctx, int64(page))
-		if err != nil {
-			return nil, fmt.Errorf("failed to query 115 Open offline page %d: %w", page, err)
-		}
-		if resp == nil || resp.Page != page || resp.Count < 0 || resp.PageCount < 0 {
-			return nil, fmt.Errorf("115 Open returned invalid offline pagination at page %d", page)
-		}
-		if page == 1 {
-			count, pageCount = resp.Count, resp.PageCount
-			if count == 0 {
-				if pageCount <= 1 && len(resp.Tasks) == 0 {
-					return nil, nil
-				}
-				return nil, errors.New("115 Open returned inconsistent empty offline pagination")
-			}
-		} else if resp.Count != count || resp.PageCount != pageCount {
-			return nil, errors.New("115 Open offline list changed during pagination; retry the query")
-		}
-		if pageCount < 1 || pageCount < page || pageCount > count || len(resp.Tasks) == 0 {
-			return nil, fmt.Errorf("115 Open returned incomplete offline pagination at page %d", page)
-		}
-		var found *OfflineTask
-		for _, item := range resp.Tasks {
-			if item.InfoHash == "" {
-				return nil, errors.New("115 Open returned an offline task without a hash")
-			}
-			if _, duplicate := seen[item.InfoHash]; duplicate {
-				return nil, errors.New("115 Open repeated an offline task during pagination; retry the query")
-			}
-			seen[item.InfoHash] = struct{}{}
-			if item.InfoHash == infoHash {
-				found = &item
-			}
-		}
-		if len(seen) > count {
-			return nil, errors.New("115 Open offline task count does not match its pages")
-		}
-		return found, nil
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
 	}
-	found, err := query(1)
+	resp, err := s.listPage(s.ctx, int64(page))
+	if err != nil {
+		return nil, fmt.Errorf("failed to query 115 Open offline page %d: %w", page, err)
+	}
+	if resp == nil || resp.Page != page || resp.Count < 0 || resp.PageCount < 0 {
+		return nil, fmt.Errorf("115 Open returned invalid offline pagination at page %d", page)
+	}
+	if page == 1 {
+		s.count, s.pageCount = resp.Count, resp.PageCount
+		if s.count == 0 {
+			if s.pageCount <= 1 && len(resp.Tasks) == 0 {
+				s.visited[page] = offlinePageBounds{}
+				return nil, nil
+			}
+			return nil, errors.New("115 Open returned inconsistent empty offline pagination")
+		}
+	} else if resp.Count != s.count || resp.PageCount != s.pageCount {
+		return nil, errors.New("115 Open offline list changed during pagination; retry the query")
+	}
+	if s.pageCount < 1 || s.pageCount < page || s.pageCount > s.count || len(resp.Tasks) == 0 {
+		return nil, fmt.Errorf("115 Open returned incomplete offline pagination at page %d", page)
+	}
+	var found *OfflineTask
+	bounds := offlinePageBounds{hasAddTime: true}
+	for i, item := range resp.Tasks {
+		if item.InfoHash == "" {
+			return nil, errors.New("115 Open returned an offline task without a hash")
+		}
+		if _, duplicate := s.seen[item.InfoHash]; duplicate {
+			return nil, errors.New("115 Open repeated an offline task during pagination; retry the query")
+		}
+		s.seen[item.InfoHash] = struct{}{}
+		if item.AddTime <= 0 {
+			bounds.hasAddTime = false
+		} else if i == 0 || item.AddTime < bounds.minAddTime {
+			bounds.minAddTime = item.AddTime
+		}
+		if item.AddTime > bounds.maxAddTime {
+			bounds.maxAddTime = item.AddTime
+		}
+		if item.InfoHash == s.infoHash {
+			found = &item
+		}
+	}
+	if len(s.seen) > s.count {
+		return nil, errors.New("115 Open offline task count does not match its pages")
+	}
+	s.visited[page] = bounds
+	return found, nil
+}
+
+func (s *offlinePageSearcher) detectDirection() int {
+	first, ok1 := s.visited[1]
+	last, ok2 := s.visited[s.pageCount]
+	if !ok1 || !ok2 || !first.hasAddTime || !last.hasAddTime {
+		return 0
+	}
+	if first.maxAddTime <= last.minAddTime+offlineAddTimeSkew && first.minAddTime < last.maxAddTime {
+		return 1
+	}
+	if first.minAddTime+offlineAddTimeSkew >= last.maxAddTime && first.maxAddTime > last.minAddTime {
+		return -1
+	}
+	return 0
+}
+
+func (s *offlinePageSearcher) logicalToPhysical(dir, logical int) int {
+	if dir > 0 {
+		return logical
+	}
+	return s.pageCount + 1 - logical
+}
+
+func (s *offlinePageSearcher) logicalBounds(dir, logical int) (offlinePageBounds, bool) {
+	b, ok := s.visited[s.logicalToPhysical(dir, logical)]
+	return b, ok
+}
+
+func (s *offlinePageSearcher) orderedAt(dir, logical int) bool {
+	current, ok := s.logicalBounds(dir, logical)
+	if !ok || !current.hasAddTime {
+		return false
+	}
+	for prev := logical - 1; prev >= 1; prev-- {
+		if b, ok := s.logicalBounds(dir, prev); ok {
+			if !b.hasAddTime || b.maxAddTime > current.minAddTime+offlineAddTimeSkew {
+				return false
+			}
+			break
+		}
+	}
+	for next := logical + 1; next <= s.pageCount; next++ {
+		if b, ok := s.logicalBounds(dir, next); ok {
+			if !b.hasAddTime || current.maxAddTime > b.minAddTime+offlineAddTimeSkew {
+				return false
+			}
+			break
+		}
+	}
+	return true
+}
+
+func (s *offlinePageSearcher) visitLogical(dir, logical int) (*OfflineTask, bool, error) {
+	found, err := s.query(s.logicalToPhysical(dir, logical))
 	if err != nil || found != nil {
-		return found, err
+		return found, true, err
 	}
-	high, low := pageCount, 2
+	return nil, s.orderedAt(dir, logical), nil
+}
+
+func (s *offlinePageSearcher) searchAddTimeWindow(dir int, targetAddTime int64) (*OfflineTask, bool, error) {
+	lowTime := targetAddTime - offlineAddTimeWindow
+	highTime := targetAddTime + offlineAddTimeWindow
+	oldest, _ := s.logicalBounds(dir, 1)
+	newest, _ := s.logicalBounds(dir, s.pageCount)
+
+	if newest.minAddTime < lowTime {
+		found, ok, err := s.visitLogical(dir, s.pageCount-1)
+		if err != nil || found != nil || !ok {
+			return found, ok, err
+		}
+		if prev, _ := s.logicalBounds(dir, s.pageCount-1); prev.maxAddTime < lowTime {
+			return nil, true, nil
+		}
+	}
+	if oldest.minAddTime > highTime {
+		found, ok, err := s.visitLogical(dir, 2)
+		if err != nil || found != nil || !ok {
+			return found, ok, err
+		}
+		if next, _ := s.logicalBounds(dir, 2); next.minAddTime > highTime {
+			return nil, true, nil
+		}
+	}
+
+	start := 1
+	if oldest.maxAddTime < lowTime {
+		lo, hi := 1, s.pageCount
+		if newest.maxAddTime < lowTime {
+			hi = s.pageCount - 1
+		}
+		if newest.minAddTime <= highTime && hi > 1 {
+			for step := 1; hi-step > 1; step *= 2 {
+				candidate := hi - step
+				found, ok, err := s.visitLogical(dir, candidate)
+				if err != nil || found != nil || !ok {
+					return found, ok, err
+				}
+				if b, _ := s.logicalBounds(dir, candidate); b.maxAddTime < lowTime {
+					lo = candidate
+					break
+				}
+				hi = candidate
+			}
+		}
+		for lo+1 < hi {
+			mid := lo + (hi-lo)/2
+			found, ok, err := s.visitLogical(dir, mid)
+			if err != nil || found != nil || !ok {
+				return found, ok, err
+			}
+			if b, _ := s.logicalBounds(dir, mid); b.maxAddTime < lowTime {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		start = hi
+	}
+
+	for i := start; i <= s.pageCount; i++ {
+		found, ok, err := s.visitLogical(dir, i)
+		if err != nil || found != nil || !ok {
+			return found, ok, err
+		}
+		if b, _ := s.logicalBounds(dir, i); b.minAddTime > highTime {
+			return nil, true, nil
+		}
+	}
+	return nil, true, nil
+}
+
+func (s *offlinePageSearcher) scanRemaining() (*OfflineTask, error) {
+	high, low := s.pageCount, 2
 	takeHigh := true
 	for low <= high {
 		page := low
@@ -404,16 +561,65 @@ func findOfflineTask(ctx context.Context, infoHash string, listPage func(context
 			low++
 		}
 		takeHigh = !takeHigh
-		found, err = query(page)
-		if err != nil {
-			return nil, err
-		}
-		if found != nil {
-			return found, nil
+		found, err := s.query(page)
+		if err != nil || found != nil {
+			return found, err
 		}
 	}
-	if count > 0 && len(seen) != count {
+	if s.count > 0 && len(s.seen) != s.count {
 		return nil, errors.New("115 Open offline task count does not match its pages")
 	}
 	return nil, nil
+}
+
+// findOfflineTask checks both ends of the paginated list first so recent tasks
+// are found in two requests. When an addedAt timestamp hint is provided and
+// observed pages are monotonically ordered by add_time, it proves absence by
+// searching only the pages intersecting [addedAt-24h, addedAt+24h] and their
+// bounding neighbors, falling back to a full scan if timestamps are missing or
+// out of order.
+func findOfflineTask(ctx context.Context, infoHash string, listPage func(context.Context, int64) (*OfflineTaskListResp, error), addedAt ...int64) (*OfflineTask, error) {
+	if strings.TrimSpace(infoHash) == "" {
+		return nil, errors.New("offline task hash is required")
+	}
+	s := &offlinePageSearcher{
+		ctx:      ctx,
+		infoHash: infoHash,
+		listPage: listPage,
+		seen:     make(map[string]struct{}),
+		visited:  make(map[int]offlinePageBounds),
+	}
+	found, err := s.query(1)
+	if err != nil || found != nil {
+		return found, err
+	}
+	if s.count == 0 || s.pageCount <= 1 {
+		if s.count > 0 && len(s.seen) != s.count {
+			return nil, errors.New("115 Open offline task count does not match its pages")
+		}
+		return nil, nil
+	}
+	found, err = s.query(s.pageCount)
+	if err != nil || found != nil {
+		return found, err
+	}
+	if s.pageCount == 2 {
+		if len(s.seen) != s.count {
+			return nil, errors.New("115 Open offline task count does not match its pages")
+		}
+		return nil, nil
+	}
+	var targetAddTime int64
+	if len(addedAt) > 0 && addedAt[0] > 0 {
+		targetAddTime = addedAt[0]
+	}
+	if targetAddTime > 0 {
+		if dir := s.detectDirection(); dir != 0 {
+			found, decided, err := s.searchAddTimeWindow(dir, targetAddTime)
+			if err != nil || found != nil || decided {
+				return found, err
+			}
+		}
+	}
+	return s.scanRemaining()
 }
