@@ -294,46 +294,14 @@ func Test115CloudDeleteSingleResults(t *testing.T) {
 		lookups    int
 		deletions  int
 	}{
-		{name: "completed", state: tache.StateSucceeded, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1},
-		{name: "failed cloud task", state: tache.StateFailed, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
-			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
-				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
-					return &tool.Open115TaskStatus{State: -1}, nil
-				}
-			}},
-		{name: "cloud record absent", state: tache.StateCanceled, code: 200, cloudState: "deleted", deleted: true, lookups: 1,
-			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
-				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) { return nil, nil }
-			}},
-		{name: "cloud downloading", state: tache.StateSucceeded, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
-			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
-				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
-					return &tool.Open115TaskStatus{State: 1, Status: tool.Status{Progress: 69.2703}}, nil
-				}
-			}},
-		{name: "local failed while cloud downloading", state: tache.StateFailed, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
-			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
-				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
-					return &tool.Open115TaskStatus{State: 1, Status: tool.Status{Progress: 69.2703}}, nil
-				}
-			}},
-		{name: "local running while cloud downloading", state: tache.StateRunning, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
-			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
-				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
-					return &tool.Open115TaskStatus{State: 1, Status: tool.Status{Progress: 69.2703}}, nil
-				}
-			}},
-		{name: "local pending while cloud queued", state: tache.StatePending, code: 200, cloudState: "deleted", deleted: true, lookups: 1, deletions: 1,
-			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
-				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) {
-					return &tool.Open115TaskStatus{State: 0}, nil
-				}
-			}},
-		{name: "lookup failed", state: tache.StateFailed, code: 500, cloudState: "none", lookups: 1,
-			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
-				fake.lookup = func(tool.Open115Reference) (*tool.Open115TaskStatus, error) { return nil, errors.New("lookup failed") }
-			}},
-		{name: "delete outcome unknown", state: tache.StateSucceeded, code: 500, cloudState: "unknown", lookups: 1, deletions: 1,
+		{name: "completed", state: tache.StateSucceeded, code: 200, cloudState: "deleted", deleted: true, deletions: 1},
+		{name: "failed cloud task", state: tache.StateFailed, code: 200, cloudState: "deleted", deleted: true, deletions: 1},
+		{name: "cloud record absent", state: tache.StateCanceled, code: 200, cloudState: "deleted", deleted: true, deletions: 1},
+		{name: "cloud downloading", state: tache.StateSucceeded, code: 200, cloudState: "deleted", deleted: true, deletions: 1},
+		{name: "local failed while cloud downloading", state: tache.StateFailed, code: 200, cloudState: "deleted", deleted: true, deletions: 1},
+		{name: "local running while cloud downloading", state: tache.StateRunning, code: 200, cloudState: "deleted", deleted: true, deletions: 1},
+		{name: "local pending while cloud queued", state: tache.StatePending, code: 200, cloudState: "deleted", deleted: true, deletions: 1},
+		{name: "delete outcome unknown", state: tache.StateSucceeded, code: 500, cloudState: "unknown", deletions: 1,
 			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
 				fake.delete = func(tool.Open115Reference) error { return context.DeadlineExceeded }
 			}},
@@ -342,7 +310,7 @@ func Test115CloudDeleteSingleResults(t *testing.T) {
 			configure: func(_ *testing.T, fake *cloudDeleteTestTool) {
 				fake.validateErr = fmt.Errorf("%w: account changed", tool.ErrTaskConflict)
 			}},
-		{name: "tombstone failed after cloud deletion", state: tache.StateSucceeded, code: 500, cloudState: "deleted", lookups: 1, deletions: 1,
+		{name: "tombstone failed after cloud deletion", state: tache.StateSucceeded, code: 500, cloudState: "deleted", deletions: 1,
 			configure: func(t *testing.T, _ *cloudDeleteTestTool) { fail115TombstoneWrites(t) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {

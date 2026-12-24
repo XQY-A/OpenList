@@ -464,6 +464,11 @@ func (t *DownloadTask) run115() error {
 				return t.Ctx().Err()
 			}
 			err := client.Delete(ctx, reference, false)
+			if err == nil {
+				// The cancel path already deleted the 115 cloud record; persist
+				// it so later local task cleanup does not send another delete.
+				_ = t.setCloudDeleteState(CloudDeleteDeleted, false, SourceFileDeleteNone)
+			}
 			unlock()
 			cancel()
 			return errors.Join(t.Ctx().Err(), err)

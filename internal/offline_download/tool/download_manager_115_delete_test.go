@@ -219,11 +219,8 @@ func TestDownloadTaskManagerCloudCleanupWriteFailureCannotDeleteReappearedHash(t
 				t.Fatalf("failed confirmation lost its pre-lookup durable intent: %+v", stored)
 			}
 			wantDeletions := 1
-			if initiallyMissing {
-				wantDeletions = 0
-			}
-			if lookups, deletions := client.calls(); lookups != 1 || deletions != wantDeletions {
-				t.Fatalf("initial cloud calls = %d/%d, want 1/%d", lookups, deletions, wantDeletions)
+			if lookups, deletions := client.calls(); lookups != 0 || deletions != wantDeletions {
+				t.Fatalf("initial cloud calls = %d/%d, want 0/%d", lookups, deletions, wantDeletions)
 			}
 			rejectConfirmation.Store(false)
 
@@ -244,7 +241,7 @@ func TestDownloadTaskManagerCloudCleanupWriteFailureCannotDeleteReappearedHash(t
 				}
 				restarted.Start()
 				restarted.Pause()
-				if lookups, deletions := client.calls(); lookups != index+1 || deletions != wantDeletions {
+				if lookups, deletions := client.calls(); lookups != index || deletions != wantDeletions {
 					t.Fatalf("restart touched the cloud: %d/%d", lookups, deletions)
 				}
 				stored, _ = manager115Snapshot(t, record.TaskID)
@@ -256,7 +253,7 @@ func TestDownloadTaskManagerCloudCleanupWriteFailureCannotDeleteReappearedHash(t
 				if !errors.Is(err, ErrTaskConflict) || !errors.As(err, &conflict) || conflict.Reason != "cloud_delete_unknown" || result.LocalDeleted || result.CloudState != CloudDeleteUnknown {
 					t.Fatalf("restarted cleanup accepted a same-hash record in state %d: %+v, %v", cloudState, result, err)
 				}
-				if lookups, deletions := client.calls(); lookups != index+2 || deletions != wantDeletions {
+				if lookups, deletions := client.calls(); lookups != index+1 || deletions != wantDeletions {
 					t.Fatalf("reconciliation repeated a deletion: %d/%d", lookups, deletions)
 				}
 				stored, _ = manager115Snapshot(t, record.TaskID)
@@ -277,7 +274,7 @@ func TestDownloadTaskManagerCloudCleanupWriteFailureCannotDeleteReappearedHash(t
 			if err != nil || !result.LocalDeleted || result.CloudState != CloudDeleteDeleted {
 				t.Fatalf("reliable absence did not finish local cleanup: %+v, %v", result, err)
 			}
-			if lookups, deletions := client.calls(); lookups != 4 || deletions != wantDeletions {
+			if lookups, deletions := client.calls(); lookups != 3 || deletions != wantDeletions {
 				t.Fatalf("final reconciliation repeated a cloud mutation: %d/%d", lookups, deletions)
 			}
 			stored, _ = manager115Snapshot(t, record.TaskID)

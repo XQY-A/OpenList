@@ -286,12 +286,14 @@ storage/account binding. Active local tasks (pending, running, waiting retry,
 canceling) are canceled before cloud deletion runs, so they no longer need to
 finish first.
 
-Before cloud deletion, the server checks the current bound account and queries
-the cloud task. Cloud tasks in any state (including queued `0`, downloading `1`,
-completed `2`, or failed `-1`) are deleted via the 115 offline delete API; a
-reliable complete lookup proving absence is also treated as deleted (for
-record-only cleanup). Account change, query failure, or an uncertain deletion
-response leaves the local task intact.
+Before cloud deletion, the server checks the current bound account. Record-only
+cleanup sends the saved `info_hash` directly to the 115 offline delete API without
+scanning the paginated task list; source-file deletion and reconciliation of an
+uncertain outcome still look up the cloud task first. Cloud tasks in any state
+(including queued `0`, downloading `1`, completed `2`, or failed `-1`) are
+deleted; a reliable complete lookup proving absence is treated as deleted for
+record-only reconciliation. Account change, reconciliation query failure, or an
+uncertain deletion response leaves the local task intact.
 Cloud requests and waits for task/account coordination are bounded by a timeout.
 
 Cloud deletion defaults to `del_source_file=0`, preserving downloaded files.
@@ -307,7 +309,7 @@ independently. For cross-storage downloads, finish the transfer before removing
 the 115 source files it still needs.
 
 The server synchronously saves cloud deletion intent and the source file option
-before the first lookup. It then saves the confirmed result, saves the local
+before the first cloud request. It then saves the confirmed result, saves the local
 deletion marker and removes the list entry. Saving intent before lookup also
 protects a confirmed absence whose later database write fails. A first attempt
 that proves no deletion was sent can reset its intent and file option after a
@@ -334,7 +336,7 @@ Older snapshots without a file option restore as keeping files.
 
 The 115 API has no task generation or conditional-delete parameter. Coordination
 covers this OpenList process; another client can recreate the same hash between
-the cloud query and deletion. This is not an atomic check-and-delete across
+a cloud lookup and deletion. This is not an atomic check-and-delete across
 clients.
 
 ### Deletion results
@@ -431,7 +433,7 @@ files cannot be upgraded to deleting them.
 
 ## 当前源码全量接口清单
 
-源码摘要：`0ec9d2e4e40ffe529d866623d7aa92571f66684e8570f359e4a5e26827d74b74`。共 398 个方法／路径注册项（Gin Any 按一个注册项计），OpenAPI 展开为 470 个标准方法操作。
+源码摘要：`0a76333496b758abc55f75c688334a894e6c0926eafb3f9943e5fea8d9764bcb`。共 398 个方法／路径注册项（Gin Any 按一个注册项计），OpenAPI 展开为 470 个标准方法操作。
 
 `Any` 推荐按 POST JSON 调用；OpenAPI 展开其七种可表示的标准方法，额外 CONNECT／TRACE 仅在 Gin Any 中支持。下面的请求结构名称可在后文查找。所有条目均来自当前源码，不含官方文档里未在当前分支注册的路径。
 

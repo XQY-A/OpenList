@@ -64,31 +64,18 @@ func assertCloudDelete115Preserved(t *testing.T, store *download115TestStore) {
 	}
 }
 
-func TestDownload115CloudDeletionAllowsAllCloudAndLocalStates(t *testing.T) {
+func TestDownload115CloudDeletionAllowsAllLocalStatesWithoutLookup(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		state      int
-		progress   float64
 		localState tache.State
-		missing    bool
-		lookupErr  error
-		wantDelete bool
-		wantOK     bool
 	}{
-		{name: "completed", state: 2, progress: 100, wantDelete: true, wantOK: true},
-		{name: "failed", state: -1, wantDelete: true, wantOK: true},
-		{name: "locally failed while cloud completed", state: 2, localState: tache.StateFailed, wantDelete: true, wantOK: true},
-		{name: "locally failed while cloud downloading", state: 1, progress: 69.2703, localState: tache.StateFailed, wantDelete: true, wantOK: true},
-		{name: "locally canceled", state: -1, localState: tache.StateCanceled, wantDelete: true, wantOK: true},
-		{name: "locally pending while cloud queued", state: 0, localState: tache.StatePending, wantDelete: true, wantOK: true},
-		{name: "locally running while cloud downloading", state: 1, progress: 69.2703, localState: tache.StateRunning, wantDelete: true, wantOK: true},
-		{name: "locally waiting retry while cloud downloading", state: 1, progress: 69.2703, localState: tache.StateWaitingRetry, wantDelete: true, wantOK: true},
-		{name: "locally canceling while cloud downloading", state: 1, progress: 69.2703, localState: tache.StateCanceling, wantDelete: true, wantOK: true},
-		{name: "missing", missing: true, wantOK: true},
-		{name: "cloud pending", state: 0, wantDelete: true, wantOK: true},
-		{name: "cloud downloading fractional", state: 1, progress: 69.2703, wantDelete: true, wantOK: true},
-		{name: "unrecognized cloud state", state: 3, wantDelete: true, wantOK: true},
-		{name: "lookup failed", lookupErr: errors.New("cloud unavailable")},
+		{name: "completed"},
+		{name: "locally failed", localState: tache.StateFailed},
+		{name: "locally canceled", localState: tache.StateCanceled},
+		{name: "locally pending", localState: tache.StatePending},
+		{name: "locally running", localState: tache.StateRunning},
+		{name: "locally waiting retry", localState: tache.StateWaitingRetry},
+		{name: "locally canceling", localState: tache.StateCanceling},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			download, store, client := newCloudDelete115TestTask(t, "task")
@@ -96,42 +83,29 @@ func TestDownload115CloudDeletionAllowsAllCloudAndLocalStates(t *testing.T) {
 			if tc.localState != 0 {
 				download.SetState(tc.localState)
 			}
-			client.lookup = func(_ context.Context, reference Open115Reference) (*Open115TaskStatus, error) {
+			client.delete = func(_ context.Context, reference Open115Reference) error {
 				if reference != download.Open115Reference() {
-					return nil, errors.New("lookup did not use the persisted cloud reference")
+					return errors.New("delete did not use the persisted cloud reference")
 				}
 				if activeLocal && download.Ctx().Err() == nil {
-					return nil, errors.New("active local task was not canceled before cloud lookup")
+					return errors.New("active local task was not canceled before cloud deletion")
 				}
-				if tc.missing || tc.lookupErr != nil {
-					return nil, tc.lookupErr
-				}
-				return &Open115TaskStatus{
-					State:  tc.state,
-					Status: Status{Progress: tc.progress},
-				}, nil
+				return nil
 			}
 			result, err := download.DeleteCloudRecord(context.Background(), false)
-			if (err == nil) != tc.wantOK || result.LocalDeleted != tc.wantOK {
-				t.Fatalf("result = %+v, error = %v, want success %v", result, err, tc.wantOK)
+			if err != nil || !result.LocalDeleted {
+				t.Fatalf("result = %+v, error = %v", result, err)
 			}
 			lookups, deletions := client.calls()
-			if lookups != 1 || (deletions == 1) != tc.wantDelete {
-				t.Fatalf("cloud calls = %d lookups, %d deletions", lookups, deletions)
+			if lookups != 0 || deletions != 1 {
+				t.Fatalf("cloud calls = %d lookups, %d deletions; want 0 and 1", lookups, deletions)
 			}
-			if tc.wantOK {
-				record := store.snapshot()
-				if result.CloudState != "deleted" || record.CloudDeleteState != "deleted" || record.CloudDeletedAt == nil || record.DeletedAt == nil {
-					t.Fatalf("successful cleanup was not durably completed: %+v, %+v", result, record)
-				}
-				if len(client.deleteSourceFiles) > 0 && client.deleteSourceFiles[0] {
-					t.Fatalf("record-only deletion unexpectedly requested source file removal: %v", client.deleteSourceFiles)
-				}
-			} else {
-				assertCloudDelete115Preserved(t, store)
-				if result.CloudState != CloudDeleteNone || store.snapshot().CloudDeleteState != CloudDeleteNone {
-					t.Fatal("a rejected lookup did not durably release its unused deletion intent")
-				}
+			record := store.snapshot()
+			if result.CloudState != "deleted" || record.CloudDeleteState != "deleted" || record.CloudDeletedAt == nil || record.DeletedAt == nil {
+				t.Fatalf("successful cleanup was not durably completed: %+v, %+v", result, record)
+			}
+			if len(client.deleteSourceFiles) != 1 || client.deleteSourceFiles[0] {
+				t.Fatalf("record-only deletion unexpectedly requested source file removal: %v", client.deleteSourceFiles)
 			}
 		})
 	}
@@ -284,78 +258,8 @@ func TestDownload115CloudDeletionUnknownResponseRechecksBeforeRecovery(t *testin
 	if err != nil || !result.LocalDeleted || result.CloudState != "deleted" {
 		t.Fatalf("reliable absence did not complete recovery: %+v, %v", result, err)
 	}
-	if lookups, deletions := client.calls(); lookups != 7 || deletions != 1 {
+	if lookups, deletions := client.calls(); lookups != 6 || deletions != 1 {
 		t.Fatalf("recovery repeated the cloud write: %d lookups, %d deletions", lookups, deletions)
-	}
-}
-
-func TestDownload115CloudDeletionUnusedIntentRollback(t *testing.T) {
-	for _, rejected := range []struct {
-		name      string
-		lookupErr error
-	}{
-		{name: "query failed", lookupErr: errors.New("query unavailable")},
-	} {
-		for _, failRollback := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/rollback_fails=%t", rejected.name, failRollback), func(t *testing.T) {
-				download, store, client := newCloudDelete115TestTask(t, "task")
-				client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) {
-					if store.snapshot().CloudDeleteState != CloudDeleteDeleting {
-						return nil, errors.New("lookup preceded its durable intent")
-					}
-					return nil, rejected.lookupErr
-				}
-				if failRollback {
-					store.saveError = func(record model.OfflineDownload115Task) error {
-						if record.CloudDeleteState == CloudDeleteNone {
-							if download.cloudDeleteResult().CloudState != CloudDeleteDeleting {
-								t.Error("rollback published none before its write completed")
-							}
-							return errors.New("rollback write failed")
-						}
-						return nil
-					}
-				}
-				result, err := download.DeleteCloudRecord(context.Background(), false)
-				if err == nil || result.LocalDeleted {
-					t.Fatalf("rejected cloud query removed the task: %+v, %v", result, err)
-				}
-				wantState := CloudDeleteNone
-				if failRollback {
-					wantState = CloudDeleteDeleting
-					var failure *CloudDeleteError
-					if !errors.As(err, &failure) || failure.Reason != "persistence_failed" {
-						t.Fatalf("rollback write failure lost its reason: %v", err)
-					}
-				}
-				if result.CloudState != wantState || store.snapshot().CloudDeleteState != wantState {
-					t.Fatalf("rollback state = %+v, stored = %+v", result, store.snapshot())
-				}
-				if lookups, deletes := client.calls(); lookups != 1 || deletes != 0 {
-					t.Fatalf("rejected cloud query triggered unexpected calls: %d/%d", lookups, deletes)
-				}
-				store.saveError = nil
-				client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) {
-					return &Open115TaskStatus{State: 2}, nil
-				}
-				result, err = download.DeleteCloudRecord(context.Background(), false)
-				if failRollback {
-					var conflict *CloudDeleteError
-					if !errors.Is(err, ErrTaskConflict) || !errors.As(err, &conflict) || conflict.Reason != "cloud_delete_unknown" || result.LocalDeleted {
-						t.Fatalf("failed rollback authorized another deletion attempt: %+v, %v", result, err)
-					}
-					client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) { return nil, nil }
-					result, err = download.DeleteCloudRecord(context.Background(), false)
-				}
-				if err != nil || !result.LocalDeleted || store.snapshot().DeletedAt == nil {
-					t.Fatalf("reconciliation did not finish: %+v, %v", result, err)
-				}
-				_, deletes := client.calls()
-				if (failRollback && deletes != 0) || (!failRollback && deletes != 1) {
-					t.Fatalf("cloud deletion count = %d after rollback failure %v", deletes, failRollback)
-				}
-			})
-		}
 	}
 }
 
@@ -501,7 +405,7 @@ func TestDownload115CloudDeletionSerializesTaskRetryAndMetadataReads(t *testing.
 	case <-time.After(3 * time.Second):
 		t.Fatal("metadata reads blocked indefinitely")
 	}
-	if lookups, deletions := client.calls(); lookups != 1 || deletions != 1 {
+	if lookups, deletions := client.calls(); lookups != 0 || deletions != 1 {
 		t.Fatalf("metadata or duplicate operations touched the cloud: %d/%d", lookups, deletions)
 	}
 }
@@ -580,7 +484,7 @@ func TestDownload115CloudDeletionHonorsTombstoneWrittenDuringLookup(t *testing.T
 	cleanupCloudDelete115Worker(t, exited, unblock)
 	go func() {
 		defer close(exited)
-		result, err := download.DeleteCloudRecord(context.Background(), false)
+		result, err := download.DeleteCloudRecord(context.Background(), true)
 		done <- cloudDelete115Outcome{result, err}
 	}()
 	select {
