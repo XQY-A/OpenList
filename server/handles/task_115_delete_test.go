@@ -402,7 +402,7 @@ func Test115CloudDeleteBatchPartialSuccessAndDuplicates(t *testing.T) {
 			t.Errorf("result %d = %#v, want code %d", index, result, wantCodes[index])
 		}
 	}
-	if !reflect.DeepEqual(results[0], results[7]) || !reflect.DeepEqual(results[1], results[8]) || len(fake.lookups) != 3 || len(fake.deletions) != 3 {
+	if !reflect.DeepEqual(results[0], results[7]) || !reflect.DeepEqual(results[1], results[8]) || len(fake.lookups) != 0 || len(fake.deletions) != 3 {
 		t.Errorf("duplicate IDs repeated an operation: results=%#v, lookups=%d, deletions=%d", results, len(fake.lookups), len(fake.deletions))
 	}
 	if !reflect.DeepEqual(fake.deleteSourceFiles, []bool{true, true, true}) {
@@ -435,11 +435,11 @@ func Test115CloudDeleteClearFiltersAndRetainsFailures(t *testing.T) {
 				task115Fixture{other, tache.StateSucceeded, tool.SubmissionAccepted},
 				task115Fixture{nil, tache.StateSucceeded, tool.SubmissionAccepted})
 			fake := installCloudDeleteTestTool(t)
-			fake.lookup = func(reference tool.Open115Reference) (*tool.Open115TaskStatus, error) {
+			fake.delete = func(reference tool.Open115Reference) error {
 				if reference.InfoHash == "Cloud-ReCeIpT:+/="+ids[1] {
-					return nil, errors.New("lookup unavailable")
+					return errors.New("delete unavailable")
 				}
-				return &tool.Open115TaskStatus{State: 2}, nil
+				return nil
 			}
 			response := request115Task(t, task115Router(manager), owner, http.MethodPost,
 				"/"+route+"?delete_cloud_record=true&delete_source_file=true", "")
@@ -448,7 +448,7 @@ func Test115CloudDeleteClearFiltersAndRetainsFailures(t *testing.T) {
 			if route == "clear_done" {
 				wantCount = 4
 			}
-			if len(results) != wantCount || len(fake.lookups) != wantCount || len(fake.deletions) != wantCount-1 {
+			if len(results) != wantCount || len(fake.lookups) != 0 || len(fake.deletions) != wantCount {
 				t.Fatalf("clear results=%#v, lookups=%d, deletions=%d", results, len(fake.lookups), len(fake.deletions))
 			}
 			byID := make(map[string]taskDeleteResult, len(results))
@@ -460,6 +460,8 @@ func Test115CloudDeleteClearFiltersAndRetainsFailures(t *testing.T) {
 				cloudState := "none"
 				if wantDeleted {
 					cloudState = "deleted"
+				} else if index < wantCount {
+					cloudState = "unknown"
 				}
 				assertCloudDeletePersistence(t, manager, id, wantDeleted, cloudState)
 				result, exists := byID[id]
@@ -473,6 +475,8 @@ func Test115CloudDeleteClearFiltersAndRetainsFailures(t *testing.T) {
 					wantFiles := tool.SourceFileDeleteNone
 					if wantDeleted {
 						wantFiles = tool.SourceFileDeleteDeleted
+					} else if index < wantCount {
+						wantFiles = tool.SourceFileDeleteUnknown
 					}
 					if result.SourceFileDeleteState != wantFiles {
 						t.Errorf("clear result lost the file deletion outcome: %+v", result)

@@ -268,13 +268,10 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 		}
 		return t.cloudDeleteResult(), cause
 	}
-	// Record-only deletion does not need the task list: 115's offline delete
-	// API accepts the persisted info_hash directly. Source-file deletion and
-	// uncertain reconciliation still use Lookup to establish record evidence.
-	if firstAttempt && !deleteSourceFile {
-		// 115's offline delete API accepts info_hash directly, so the first
-		// cleanup does not scan the paginated offline list. Lookup is only
-		// used to reconcile a previously uncertain outcome below.
+	// 115's offline delete API accepts the persisted info_hash directly, so a
+	// first cleanup does not scan the paginated offline list. Lookup is only
+	// used to reconcile a previously uncertain or already deleted outcome.
+	if firstAttempt {
 		if err := ctx.Err(); err != nil {
 			return beforeDispatchError(&CloudDeleteError{Reason: "operation_canceled", Err: err})
 		}
@@ -298,9 +295,6 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 	} else {
 		status, err := client.Lookup(ctx, reference)
 		if err != nil {
-			if firstAttempt {
-				return beforeDispatchError(cloudDeleteRequestError("cloud_query_failed", err))
-			}
 			return t.cloudDeleteResult(), cloudDeleteRequestError("cloud_query_failed", err)
 		}
 		if status != nil {
@@ -309,28 +303,9 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 			if initialState == CloudDeleteDeleted {
 				return t.cloudDeleteResult(), cloudDeleteConflict("cloud_record_reappeared", "the previously deleted cloud record has reappeared; refusing to delete a new download")
 			}
-			if !firstAttempt {
-				return t.cloudDeleteResult(), cloudDeleteConflict("cloud_delete_unknown", "the previous cloud deletion outcome is unknown; refusing to delete a record that may belong to a new download")
-			}
-			// Recheck the durable row after Lookup, since another process may
-			// have written a local tombstone while this request was querying.
-			if err := t.setCloudDeleteState(CloudDeleteDeleting, deleteSourceFile, fileState); err != nil {
-				return t.cloudDeleteResult(), err
-			}
-			if err := ctx.Err(); err != nil {
-				return beforeDispatchError(&CloudDeleteError{Reason: "operation_canceled", Err: err})
-			}
-			if err := client.Delete(ctx, reference, deleteSourceFile); err != nil {
-				if deleteSourceFile {
-					fileState = SourceFileDeleteUnknown
-				}
-				saveErr := t.setCloudDeleteState(CloudDeleteUnknown, deleteSourceFile, fileState)
-				return t.cloudDeleteResult(), cloudDeleteRequestError("cloud_delete_unknown", errors.Join(err, saveErr))
-			}
-			if deleteSourceFile {
-				fileState = SourceFileDeleteDeleted
-			}
-		} else if deleteSourceFile && fileState != SourceFileDeleteDeleted {
+			return t.cloudDeleteResult(), cloudDeleteConflict("cloud_delete_unknown", "the previous cloud deletion outcome is unknown; refusing to delete a record that may belong to a new download")
+		}
+		if deleteSourceFile && fileState != SourceFileDeleteDeleted {
 			// Absence confirms only the cloud record. A lost response or a record
 			// removed by another client cannot confirm that source files were deleted.
 			fileState = SourceFileDeleteUnknown

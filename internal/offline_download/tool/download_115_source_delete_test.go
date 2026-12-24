@@ -51,40 +51,37 @@ func TestDownload115SourceDeletionPersistsIntentAndResult(t *testing.T) {
 }
 
 func TestDownload115SourceDeletionCannotBeConfirmedByRecordAbsence(t *testing.T) {
-	for _, phase := range []string{"already_missing", "lost_response", "lost_response_write_failed"} {
+	for _, phase := range []string{"lost_response", "lost_response_write_failed"} {
 		t.Run(phase, func(t *testing.T) {
 			download, store, client := newCloudDelete115TestTask(t, "task")
-			wantDeletes := 0
-			if phase != "already_missing" {
-				wantDeletes = 1
-				client.delete = func(context.Context, Open115Reference) error { return context.DeadlineExceeded }
-				if phase == "lost_response_write_failed" {
-					store.saveError = func(record model.OfflineDownload115Task) error {
-						if record.CloudDeleteState == CloudDeleteUnknown {
-							return errors.New("unknown result write failed")
-						}
-						return nil
+			wantDeletes := 1
+			client.delete = func(context.Context, Open115Reference) error { return context.DeadlineExceeded }
+			if phase == "lost_response_write_failed" {
+				store.saveError = func(record model.OfflineDownload115Task) error {
+					if record.CloudDeleteState == CloudDeleteUnknown {
+						return errors.New("unknown result write failed")
 					}
+					return nil
 				}
-				result, err := download.DeleteCloudRecord(context.Background(), true)
-				if !errors.Is(err, context.DeadlineExceeded) || result.LocalDeleted ||
-					result.CloudState != CloudDeleteUnknown || result.SourceFileDeleteState != SourceFileDeleteUnknown {
-					t.Fatalf("lost response discarded the file uncertainty: %+v, %v", result, err)
-				}
-				store.saveError = nil
-				lookups, deletions := client.calls()
-				result, err = download.DeleteCloudRecord(context.Background(), false)
-				var conflict *CloudDeleteError
-				if !errors.As(err, &conflict) || conflict.Reason != "delete_option_conflict" || result.LocalDeleted {
-					t.Fatalf("changing the saved file option was accepted: %+v, %v", result, err)
-				}
-				if gotLookups, gotDeletions := client.calls(); gotLookups != lookups || gotDeletions != deletions {
-					t.Fatal("an option conflict queried or mutated the cloud")
-				}
-				result, err = download.DeleteCloudRecord(context.Background(), true)
-				if !errors.As(err, &conflict) || conflict.Reason != "cloud_delete_unknown" || result.LocalDeleted {
-					t.Fatalf("a still-present hash authorized repeated deletion: %+v, %v", result, err)
-				}
+			}
+			result, err := download.DeleteCloudRecord(context.Background(), true)
+			if !errors.Is(err, context.DeadlineExceeded) || result.LocalDeleted ||
+				result.CloudState != CloudDeleteUnknown || result.SourceFileDeleteState != SourceFileDeleteUnknown {
+				t.Fatalf("lost response discarded the file uncertainty: %+v, %v", result, err)
+			}
+			store.saveError = nil
+			lookups, deletions := client.calls()
+			result, err = download.DeleteCloudRecord(context.Background(), false)
+			var conflict *CloudDeleteError
+			if !errors.As(err, &conflict) || conflict.Reason != "delete_option_conflict" || result.LocalDeleted {
+				t.Fatalf("changing the saved file option was accepted: %+v, %v", result, err)
+			}
+			if gotLookups, gotDeletions := client.calls(); gotLookups != lookups || gotDeletions != deletions {
+				t.Fatal("an option conflict queried or mutated the cloud")
+			}
+			result, err = download.DeleteCloudRecord(context.Background(), true)
+			if !errors.As(err, &conflict) || conflict.Reason != "cloud_delete_unknown" || result.LocalDeleted {
+				t.Fatalf("a still-present hash authorized repeated deletion: %+v, %v", result, err)
 			}
 			client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) { return nil, nil }
 			for range 2 {
@@ -109,24 +106,19 @@ func TestDownload115SourceDeletionCannotBeConfirmedByRecordAbsence(t *testing.T)
 }
 
 func TestDownload115SourceDeletionPersistenceFailuresKeepEvidence(t *testing.T) {
-	for _, phase := range []string{"intent", "rollback", "confirmation", "tombstone"} {
+	for _, phase := range []string{"intent", "confirmation", "tombstone"} {
 		t.Run(phase, func(t *testing.T) {
 			download, store, client := newCloudDelete115TestTask(t, "task")
 			switch phase {
-			case "intent", "rollback", "confirmation":
+			case "intent", "confirmation":
 				failedState := map[string]string{
-					"intent": CloudDeleteDeleting, "rollback": CloudDeleteNone, "confirmation": CloudDeleteDeleted,
+					"intent": CloudDeleteDeleting, "confirmation": CloudDeleteDeleted,
 				}[phase]
 				store.saveError = func(record model.OfflineDownload115Task) error {
 					if record.CloudDeleteState == failedState {
 						return errors.New("test write failed")
 					}
 					return nil
-				}
-				if phase == "rollback" {
-					client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) {
-						return nil, errors.New("query unavailable")
-					}
 				}
 			case "tombstone":
 				store.deleteErr = errors.New("test tombstone write failed")
@@ -136,11 +128,8 @@ func TestDownload115SourceDeletionPersistenceFailuresKeepEvidence(t *testing.T) 
 				t.Fatalf("write failure reported full success: %+v, %v", result, err)
 			}
 			wantCloud, wantFiles, wantDeletes := CloudDeleteDeleted, SourceFileDeleteDeleted, 1
-			switch phase {
-			case "intent":
+			if phase == "intent" {
 				wantCloud, wantFiles, wantDeletes = CloudDeleteNone, SourceFileDeleteNone, 0
-			case "rollback":
-				wantCloud, wantFiles, wantDeletes = CloudDeleteDeleting, SourceFileDeleteDeleting, 0
 			}
 			if result.CloudState != wantCloud || result.SourceFileDeleteState != wantFiles {
 				t.Fatalf("write failure changed known evidence: %+v, want %s/%s", result, wantCloud, wantFiles)
@@ -156,36 +145,13 @@ func TestDownload115SourceDeletionPersistenceFailuresKeepEvidence(t *testing.T) 
 				client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) { return nil, nil }
 				result, err = download.DeleteCloudRecord(context.Background(), true)
 			}
-			if phase == "rollback" {
-				if err == nil || result.LocalDeleted || result.SourceFileDeleteState != SourceFileDeleteUnknown {
-					t.Fatalf("failed rollback later invented file confirmation: %+v, %v", result, err)
-				}
-			} else if err != nil || !result.LocalDeleted || result.SourceFileDeleteState != SourceFileDeleteDeleted {
+			if err != nil || !result.LocalDeleted || result.SourceFileDeleteState != SourceFileDeleteDeleted {
 				t.Fatalf("known evidence could not finish local recovery: %+v, %v", result, err)
 			}
-			if _, deletes := client.calls(); (phase == "rollback" && deletes != 0) || (phase != "rollback" && deletes != 1) {
+			if _, deletes := client.calls(); deletes != 1 {
 				t.Fatal("local recovery repeated a cloud mutation")
 			}
 		})
-	}
-}
-
-func TestDownload115SourceDeletionReleasesUnusedIntent(t *testing.T) {
-	download, store, client := newCloudDelete115TestTask(t, "task")
-	client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) {
-		return nil, errors.New("query unavailable")
-	}
-	result, err := download.DeleteCloudRecord(context.Background(), true)
-	snapshot := decodeDownload115Snapshot(t, store.snapshot())
-	if err == nil || result.CloudState != CloudDeleteNone ||
-		result.SourceFileDeleteState != SourceFileDeleteNone || snapshot.DeleteSourceFile ||
-		snapshot.SourceFileDeleteState != SourceFileDeleteNone {
-		t.Fatalf("unused file intent was not durably rolled back: %+v, %+v, %v", result, snapshot, err)
-	}
-	client.lookup = nil
-	result, err = download.DeleteCloudRecord(context.Background(), false)
-	if err != nil || !result.LocalDeleted || len(client.deleteSourceFiles) != 1 || client.deleteSourceFiles[0] {
-		t.Fatalf("a rolled-back file option could not be changed safely: %+v, %v", result, err)
 	}
 }
 

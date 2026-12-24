@@ -464,19 +464,19 @@ func TestDownload115CloudDeletionWaitsForSameAccountSubmission(t *testing.T) {
 	}
 }
 
-func TestDownload115CloudDeletionHonorsTombstoneWrittenDuringLookup(t *testing.T) {
+func TestDownload115CloudDeletionHonorsTombstoneWrittenDuringDelete(t *testing.T) {
 	download, store, client := newCloudDelete115TestTask(t, "task")
 	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
-	client.lookup = func(ctx context.Context, _ Open115Reference) (*Open115TaskStatus, error) {
+	client.delete = func(ctx context.Context, _ Open115Reference) error {
 		close(entered)
 		select {
 		case <-release:
-			return &Open115TaskStatus{State: 2}, nil
+			return nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	done := make(chan cloudDelete115Outcome, 1)
@@ -484,21 +484,21 @@ func TestDownload115CloudDeletionHonorsTombstoneWrittenDuringLookup(t *testing.T
 	cleanupCloudDelete115Worker(t, exited, unblock)
 	go func() {
 		defer close(exited)
-		result, err := download.DeleteCloudRecord(context.Background(), true)
+		result, err := download.DeleteCloudRecord(context.Background(), false)
 		done <- cloudDelete115Outcome{result, err}
 	}()
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("cleanup did not reach lookup")
+		t.Fatal("cleanup did not reach delete")
 	}
 	if err := store.Delete(download.GetID(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	unblock()
 	_ = waitCloudDelete115(t, done)
-	if _, deletions := client.calls(); deletions != 0 {
-		t.Fatal("a previously removed task dispatched a cloud deletion")
+	if _, deletions := client.calls(); deletions != 1 {
+		t.Fatal("first cleanup did not dispatch its cloud deletion")
 	}
 	if err := download.save115(); err != nil {
 		t.Fatal(err)

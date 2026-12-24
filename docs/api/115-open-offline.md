@@ -152,14 +152,15 @@ storage/account binding. Active local tasks (pending, running, waiting retry,
 canceling) are canceled before cloud deletion runs, so they no longer need to
 finish first.
 
-Before cloud deletion, the server checks the current bound account. Record-only
-cleanup sends the saved `info_hash` directly to the 115 offline delete API without
-scanning the paginated task list; source-file deletion and reconciliation of an
-uncertain outcome still look up the cloud task first. Cloud tasks in any state
-(including queued `0`, downloading `1`, completed `2`, or failed `-1`) are
-deleted; a reliable complete lookup proving absence is treated as deleted for
-record-only reconciliation. Account change, reconciliation query failure, or an
-uncertain deletion response leaves the local task intact.
+Before cloud deletion, the server checks the current bound account. A first
+cleanup sends the saved `info_hash` directly to the 115 offline delete API with
+`del_source_file=0` or `1` according to the saved option, without scanning the
+paginated task list. Cloud tasks in any state (including queued `0`, downloading
+`1`, completed `2`, or failed `-1`) are deleted. Reconciliation of an uncertain
+or already deleted outcome still looks up the cloud task first; a reliable
+complete lookup proving absence is treated as deleted for record-only cleanup.
+Account change, reconciliation query failure, or an uncertain deletion response
+leaves the local task intact.
 Cloud requests and waits for task/account coordination are bounded by a timeout.
 
 Cloud deletion defaults to `del_source_file=0`, preserving downloaded files.

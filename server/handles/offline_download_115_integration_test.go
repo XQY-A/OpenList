@@ -426,9 +426,6 @@ func Test115OfflineLifecycle(t *testing.T) {
 			}
 			if tc.deleteCloud {
 				wantCloudState, wantLookups, wantDeletes = tool.CloudDeleteDeleted, 1, 1
-				if tc.deleteFiles {
-					wantLookups = 2
-				}
 				result := decodeCloudDeleteResult(t, removed)
 				if result.TaskID != taskID || !result.LocalDeleted || result.CloudState != wantCloudState || result.SourceFileDeleteState != wantFileState || result.Code != 200 {
 					t.Fatalf("cloud deletion result = %+v", result)
