@@ -17,14 +17,15 @@ import (
 )
 
 const (
-	SubmissionPending    = "pending"
-	SubmissionSubmitting = "submitting"
-	SubmissionAccepted   = "accepted"
-	SubmissionFailed     = "failed"
-	SubmissionUnknown    = "unknown"
-	SubmissionLegacy     = "legacy"
-	open115RecordVersion = 1
-	open115Timeout       = 30 * time.Second
+	SubmissionPending             = "pending"
+	SubmissionSubmitting          = "submitting"
+	SubmissionAccepted            = "accepted"
+	SubmissionFailed              = "failed"
+	SubmissionUnknown             = "unknown"
+	SubmissionLegacy              = "legacy"
+	open115RecordVersion          = 1
+	open115Timeout                = 30 * time.Second
+	open115DeleteReconcileTimeout = 5 * time.Minute
 )
 
 // Only the fields needed to display and resume this task are stored. In

@@ -511,3 +511,39 @@ func TestDownload115CloudDeletionHonorsTombstoneWrittenDuringDelete(t *testing.T
 		t.Fatal("removed task remained retryable")
 	}
 }
+
+func TestDownload115CloudDeletionTimeoutBudget(t *testing.T) {
+	download, _, client := newCloudDelete115TestTask(t, "timeout-budget")
+	var deleteRemaining, lookupRemaining time.Duration
+	client.delete = func(ctx context.Context, _ Open115Reference) error {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return errors.New("first-attempt delete lacked a deadline")
+		}
+		deleteRemaining = time.Until(deadline)
+		return errors.New("simulated transport failure")
+	}
+	client.lookup = func(ctx context.Context, _ Open115Reference) (*Open115TaskStatus, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return nil, errors.New("reconciliation lookup lacked a deadline")
+		}
+		lookupRemaining = time.Until(deadline)
+		return nil, nil
+	}
+
+	if _, err := download.DeleteCloudRecord(context.Background(), false); err == nil {
+		t.Fatal("first attempt unexpectedly succeeded")
+	}
+	if deleteRemaining <= 0 || deleteRemaining > open115Timeout+time.Second {
+		t.Fatalf("first-attempt delete deadline = %s, want within %s", deleteRemaining, open115Timeout)
+	}
+
+	result, err := download.DeleteCloudRecord(context.Background(), false)
+	if err != nil || !result.LocalDeleted {
+		t.Fatalf("reconciliation failed: %+v, %v", result, err)
+	}
+	if lookupRemaining <= open115Timeout || lookupRemaining > open115DeleteReconcileTimeout+time.Second {
+		t.Fatalf("reconciliation lookup deadline = %s, want (%s, %s]", lookupRemaining, open115Timeout, open115DeleteReconcileTimeout)
+	}
+}

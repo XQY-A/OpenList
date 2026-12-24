@@ -197,7 +197,11 @@ func (t *DownloadTask) setCloudDeleteState(state string, deleteSourceFile bool, 
 // source files. Permissions are checked by the caller, which supplies a task ID
 // rather than accepting a cloud hash or account identity from the request.
 func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile bool) (CloudDeleteResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, open115Timeout)
+	// Proving an already-deleted record is absent requires scanning every
+	// rate-limited 115 offline list page, which can exceed open115Timeout.
+	// Keep the outer reconciliation call bounded while capping a first-attempt
+	// delete request to open115Timeout.
+	ctx, cancel := context.WithTimeout(ctx, open115DeleteReconcileTimeout)
 	defer cancel()
 	unlock, err := t.lockOperationContext(ctx)
 	if err != nil {
@@ -280,14 +284,17 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 		if err := t.setCloudDeleteState(CloudDeleteDeleting, deleteSourceFile, fileState); err != nil {
 			return t.cloudDeleteResult(), err
 		}
-		if err := client.Delete(ctx, reference, deleteSourceFile); err != nil {
+		deleteCtx, cancelDelete := context.WithTimeout(ctx, open115Timeout)
+		deleteErr := client.Delete(deleteCtx, reference, deleteSourceFile)
+		cancelDelete()
+		if deleteErr != nil {
 			// A failed response does not prove whether 115 applied the delete.
 			// Later attempts may only reconcile absence, never delete again.
 			if deleteSourceFile {
 				fileState = SourceFileDeleteUnknown
 			}
 			saveErr := t.setCloudDeleteState(CloudDeleteUnknown, deleteSourceFile, fileState)
-			return t.cloudDeleteResult(), cloudDeleteRequestError("cloud_delete_unknown", errors.Join(err, saveErr))
+			return t.cloudDeleteResult(), cloudDeleteRequestError("cloud_delete_unknown", errors.Join(deleteErr, saveErr))
 		}
 		if deleteSourceFile {
 			fileState = SourceFileDeleteDeleted
