@@ -39,6 +39,52 @@ func remove(ctx context.Context, path string) error {
 	return op.Remove(ctx, storage, actualPath)
 }
 
+func RemoveBatch(ctx context.Context, paths []string) []error {
+	results := make([]error, len(paths))
+	removeIndividually := func() []error {
+		for index, path := range paths {
+			if path == "" {
+				continue
+			}
+			results[index] = Remove(ctx, path)
+			if results[index] != nil {
+				break
+			}
+		}
+		return results
+	}
+	removeCount := 0
+	for _, path := range paths {
+		if path != "" {
+			removeCount++
+		}
+	}
+	if removeCount < 2 {
+		return removeIndividually()
+	}
+	var storage driver.Driver
+	actualPaths := make([]string, len(paths))
+	for index, path := range paths {
+		if path == "" {
+			continue
+		}
+		currentStorage, actualPath, err := op.GetStorageAndActualPath(path)
+		if err != nil {
+			return removeIndividually()
+		}
+		if storage == nil {
+			storage = currentStorage
+		} else if storage.GetStorage() != currentStorage.GetStorage() {
+			return removeIndividually()
+		}
+		actualPaths[index] = actualPath
+	}
+	if _, ok := storage.(driver.BatchRemove); !ok {
+		return removeIndividually()
+	}
+	return op.RemoveBatch(ctx, storage, actualPaths)
+}
+
 func other(ctx context.Context, args model.FsOtherArgs) (interface{}, error) {
 	storage, actualPath, err := op.GetStorageAndActualPath(args.Path)
 	if err != nil {

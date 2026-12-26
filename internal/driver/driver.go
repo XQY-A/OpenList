@@ -65,6 +65,12 @@ type Move interface {
 	Move(ctx context.Context, srcObj, dstDir model.Obj) error
 }
 
+// BatchMove moves objects to one destination and returns one result per object.
+// A request error means the provider could not confirm any per-object result.
+type BatchMove interface {
+	MoveBatch(ctx context.Context, srcObjs []model.Obj, dstDir model.Obj) ([]error, error)
+}
+
 type Rename interface {
 	Rename(ctx context.Context, srcObj model.Obj, newName string) error
 }
@@ -75,6 +81,12 @@ type Copy interface {
 
 type Remove interface {
 	Remove(ctx context.Context, obj model.Obj) error
+}
+
+// BatchRemove removes objects and returns one result per object.
+// A request error means the provider could not confirm any per-object result.
+type BatchRemove interface {
+	RemoveBatch(ctx context.Context, objs []model.Obj) ([]error, error)
 }
 
 type Put interface {

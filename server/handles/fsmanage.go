@@ -142,28 +142,41 @@ func FsMove(c *gin.Context) {
 		}
 	}
 
-	// Create all tasks immediately without any synchronous validation
-	// All validation will be done asynchronously in the background
 	var addedTasks []task.TaskExtensionInfo
-	for i, p := range req.Names {
-		if p == "" {
-			continue
-		}
-		t, err := fs.Move(c.Request.Context(), p, dstDir, len(req.Names) > i+1)
-		if t != nil {
-			addedTasks = append(addedTasks, t)
-		}
-		if err != nil {
-			common.ErrorResp(c, err, 500)
-			return
-		}
-		if req.FollowSeed {
-			seedTasks, followErr := followSeedTransfer(c, "move", p, dstDir)
+	if req.FollowSeed {
+		for i, path := range req.Names {
+			if path == "" {
+				continue
+			}
+			t, err := fs.Move(c.Request.Context(), path, dstDir, len(req.Names) > i+1)
+			if t != nil {
+				addedTasks = append(addedTasks, t)
+			}
+			if err != nil {
+				common.ErrorResp(c, err, 500)
+				return
+			}
+			seedTasks, followErr := followSeedTransfer(c, "move", path, dstDir)
 			if followErr != nil {
 				common.ErrorResp(c, followErr, 500)
 				return
 			}
 			addedTasks = append(addedTasks, seedTasks...)
+		}
+	} else {
+		skipHooks := make([]bool, len(req.Names))
+		for index := range req.Names {
+			skipHooks[index] = len(req.Names) > index+1
+		}
+		results := fs.MoveBatch(c.Request.Context(), req.Names, dstDir, skipHooks)
+		for _, result := range results {
+			if result.Task != nil {
+				addedTasks = append(addedTasks, result.Task)
+			}
+			if result.Err != nil {
+				common.ErrorResp(c, result.Err, 500)
+				return
+			}
 		}
 	}
 
@@ -417,18 +430,26 @@ func FsRemove(c *gin.Context) {
 		}
 		req.Names[i] = fullPath
 	}
-	for _, path := range req.Names {
-		if path == "" {
-			continue
+	if req.FollowSeed {
+		for _, path := range req.Names {
+			if path == "" {
+				continue
+			}
+			source, _ := fs.Get(c.Request.Context(), path, &fs.GetArgs{NoLog: true})
+			if err := fs.Remove(c.Request.Context(), path); err != nil {
+				common.ErrorResp(c, err, 500)
+				return
+			}
+			if source != nil && !source.IsDir() {
+				if err := followSeedRemove(c, path); err != nil {
+					common.ErrorResp(c, err, 500)
+					return
+				}
+			}
 		}
-		source, _ := fs.Get(c.Request.Context(), path, &fs.GetArgs{NoLog: true})
-		err := fs.Remove(c.Request.Context(), path)
-		if err != nil {
-			common.ErrorResp(c, err, 500)
-			return
-		}
-		if req.FollowSeed && source != nil && !source.IsDir() {
-			if err = followSeedRemove(c, path); err != nil {
+	} else {
+		for _, err := range fs.RemoveBatch(c.Request.Context(), req.Names) {
+			if err != nil {
 				common.ErrorResp(c, err, 500)
 				return
 			}
