@@ -315,6 +315,47 @@ func (d *Open115) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 	return err
 }
 
+func (d *Open115) MoveBatch(ctx context.Context, srcObjs []model.Obj, dstDir model.Obj) ([]error, error) {
+	results := make([]error, len(srcObjs))
+	ids := make([]string, 0, len(srcObjs))
+	resultIndices := make(map[string][]int, len(srcObjs))
+	for index, srcObj := range srcObjs {
+		if _, ok := srcObj.(*Obj); !ok {
+			results[index] = fmt.Errorf("can't convert obj")
+			continue
+		}
+		id := srcObj.GetID()
+		if id == "" {
+			results[index] = fmt.Errorf("file ID is empty")
+			continue
+		}
+		if _, exists := resultIndices[id]; !exists {
+			ids = append(ids, id)
+		}
+		resultIndices[id] = append(resultIndices[id], index)
+	}
+	if len(ids) == 0 {
+		return results, nil
+	}
+	if err := d.WaitLimit(ctx); err != nil {
+		return results, err
+	}
+	response, err := d.client.Move(ctx, &sdk.MoveReq{
+		FileIDs: strings.Join(ids, ","),
+		ToCid:   dstDir.GetID(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	moveErrors := moveBatchResponseErrors(response, ids)
+	for id, indices := range resultIndices {
+		for _, index := range indices {
+			results[index] = moveErrors[id]
+		}
+	}
+	return results, nil
+}
+
 func (d *Open115) Rename(ctx context.Context, srcObj model.Obj, newName string) (model.Obj, error) {
 	if err := d.WaitLimit(ctx); err != nil {
 		return nil, err
@@ -362,6 +403,74 @@ func (d *Open115) Remove(ctx context.Context, obj model.Obj) error {
 		return err
 	}
 	return nil
+}
+
+func (d *Open115) RemoveBatch(ctx context.Context, objs []model.Obj) ([]error, error) {
+	results := make([]error, len(objs))
+	type deleteGroup struct {
+		parentID string
+		ids      []string
+		indices  map[string][]int
+	}
+	groups := make([]deleteGroup, 0, len(objs))
+	groupByParent := make(map[string]int, len(objs))
+	for index, obj := range objs {
+		openObj, ok := obj.(*Obj)
+		if !ok {
+			results[index] = fmt.Errorf("can't convert obj")
+			continue
+		}
+		id := openObj.GetID()
+		if id == "" {
+			results[index] = fmt.Errorf("file ID is empty")
+			continue
+		}
+		groupIndex, exists := groupByParent[openObj.Pid]
+		if !exists {
+			groupIndex = len(groups)
+			groupByParent[openObj.Pid] = groupIndex
+			groups = append(groups, deleteGroup{
+				parentID: openObj.Pid,
+				indices:  make(map[string][]int),
+			})
+		}
+		group := &groups[groupIndex]
+		if _, exists := group.indices[id]; !exists {
+			group.ids = append(group.ids, id)
+		}
+		group.indices[id] = append(group.indices[id], index)
+	}
+	markUnsubmittedGroups := func(start int, err error) {
+		for _, group := range groups[start:] {
+			for _, indices := range group.indices {
+				for _, index := range indices {
+					results[index] = err
+				}
+			}
+		}
+	}
+	for groupIndex, group := range groups {
+		if err := d.WaitLimit(ctx); err != nil {
+			markUnsubmittedGroups(groupIndex, err)
+			break
+		}
+		deletedIDs, err := d.client.DelFile(ctx, &sdk.DelFileReq{
+			FileIDs:  strings.Join(group.ids, ","),
+			ParentID: group.parentID,
+		})
+		if err != nil {
+			markUnsubmittedGroups(groupIndex, err)
+			break
+		}
+		deleteErrors := batchResponseErrorForIDs(group.ids, deletedIDs, "deletion")
+		for id, indices := range group.indices {
+			itemErr := deleteErrors[id]
+			for _, index := range indices {
+				results[index] = itemErr
+			}
+		}
+	}
+	return results, nil
 }
 
 func (d *Open115) Put(ctx context.Context, dstDir model.Obj, file model.FileStreamer, up driver.UpdateProgress) error {

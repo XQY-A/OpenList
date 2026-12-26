@@ -133,12 +133,18 @@ func FsRecursiveMove(c *gin.Context) {
 
 	}
 
-	var count = 0
-	for i, fileName := range movingFileNames {
-		// move
-		_, err := fs.Move(c.Request.Context(), fileName, dstDir, len(movingFileNames) > i+1)
-		if err != nil {
-			common.ErrorResp(c, err, 500)
+	skipHooks := make([]bool, len(movingFileNames))
+	for index := range movingFileNames {
+		skipHooks[index] = len(movingFileNames) > index+1
+	}
+	moveResults := fs.MoveBatch(c.Request.Context(), movingFileNames, dstDir, skipHooks)
+	count := 0
+	for index, result := range moveResults {
+		if movingFileNames[index] == "" {
+			continue
+		}
+		if result.Err != nil {
+			common.ErrorResp(c, result.Err, 500)
 			return
 		}
 		count++

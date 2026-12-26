@@ -425,6 +425,11 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		return errors.WithStack(err)
 	}
 
+	recordMoveSuccess(ctx, storage, srcDirPath, dstDirPath, srcRawObj, srcObj, newObj)
+	return nil
+}
+
+func recordMoveSuccess(ctx context.Context, storage driver.Driver, srcDirPath, dstDirPath string, srcRawObj, srcObj, newObj model.Obj) {
 	srcKey := Key(storage, srcDirPath)
 	dstKey := Key(storage, dstDirPath)
 	if !srcRawObj.IsDir() {
@@ -449,14 +454,160 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 	}
 
 	if ctx.Value(conf.SkipHookKey) != nil || !needHandleObjsUpdateHook() {
-		return nil
+		return
 	}
 	if !srcObj.IsDir() {
 		go objsUpdateHook(context.WithoutCancel(ctx), storage, dstDirPath, false)
 	} else {
 		go objsUpdateHook(context.WithoutCancel(ctx), storage, stdpath.Join(dstDirPath, srcObj.GetName()), true)
 	}
-	return nil
+}
+
+func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, dstDirPath string, skipHooks []bool) []error {
+	results := make([]error, len(srcPaths))
+	moveIndividually := func() []error {
+		individualResults := make([]error, len(srcPaths))
+		for index, srcPath := range srcPaths {
+			if srcPath == "" {
+				continue
+			}
+			moveCtx := ctx
+			if index < len(skipHooks) && skipHooks[index] {
+				moveCtx = context.WithValue(ctx, conf.SkipHookKey, struct{}{})
+			}
+			individualResults[index] = Move(moveCtx, storage, srcPath, dstDirPath)
+			if individualResults[index] != nil {
+				break
+			}
+		}
+		return individualResults
+	}
+	batchMover, ok := storage.(driver.BatchMove)
+	if !ok {
+		return moveIndividually()
+	}
+	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
+		return moveIndividually()
+	}
+	dstDirPath = utils.FixAndCleanPath(dstDirPath)
+	type preparedMove struct {
+		index            int
+		srcDirPath       string
+		srcRawObj        model.Obj
+		srcObj           model.Obj
+		shouldHandleHook bool
+	}
+	preparedMoves := make([]preparedMove, 0, len(srcPaths))
+	moveByID := make(map[string]int, len(srcPaths))
+	duplicateIndices := make(map[int][]int, len(srcPaths))
+	hasValidationError := false
+	var dstDir model.Obj
+	var dstDirErr error
+	dstDirResolved := false
+	for index, originalPath := range srcPaths {
+		if originalPath == "" {
+			continue
+		}
+		srcPath := utils.FixAndCleanPath(originalPath)
+		if utils.PathEqual(srcPath, "/") {
+			results[index] = errors.New("move root folder is not allowed")
+			hasValidationError = true
+			continue
+		}
+		srcDirPath := stdpath.Dir(srcPath)
+		if dstDirPath == srcDirPath {
+			results[index] = errors.New("move in place")
+			hasValidationError = true
+			continue
+		}
+		srcRawObj, err := Get(ctx, storage, srcPath, true)
+		if err != nil {
+			results[index] = errors.WithMessage(err, "failed to get src object")
+			hasValidationError = true
+			continue
+		}
+		if model.ObjHasMask(srcRawObj, model.NoMove) {
+			results[index] = errors.WithStack(errs.PermissionDenied)
+			hasValidationError = true
+			continue
+		}
+		if !dstDirResolved {
+			dstDir, dstDirErr = GetUnwrap(ctx, storage, dstDirPath)
+			dstDirResolved = true
+		}
+		if dstDirErr != nil {
+			results[index] = errors.WithMessage(dstDirErr, "failed to get dst dir")
+			hasValidationError = true
+			continue
+		}
+		if model.ObjHasMask(dstDir, model.NoWrite) {
+			results[index] = errors.WithStack(errs.PermissionDenied)
+			hasValidationError = true
+			continue
+		}
+		srcObj := model.UnwrapObjName(srcRawObj)
+		if srcObj.GetID() != "" {
+			if uniqueIndex, exists := moveByID[srcObj.GetID()]; exists {
+				preparedMoves[uniqueIndex].shouldHandleHook = preparedMoves[uniqueIndex].shouldHandleHook || index >= len(skipHooks) || !skipHooks[index]
+				duplicateIndices[uniqueIndex] = append(duplicateIndices[uniqueIndex], index)
+				continue
+			}
+			moveByID[srcObj.GetID()] = len(preparedMoves)
+		}
+		preparedMoves = append(preparedMoves, preparedMove{
+			index:            index,
+			srcDirPath:       srcDirPath,
+			srcRawObj:        srcRawObj,
+			srcObj:           srcObj,
+			shouldHandleHook: index >= len(skipHooks) || !skipHooks[index],
+		})
+	}
+	if len(preparedMoves) == 0 {
+		return results
+	}
+	if hasValidationError {
+		return moveIndividually()
+	}
+	srcObjs := make([]model.Obj, len(preparedMoves))
+	for index, preparedMove := range preparedMoves {
+		srcObjs[index] = preparedMove.srcObj
+	}
+	moveErrors, err := batchMover.MoveBatch(ctx, srcObjs, dstDir)
+	if err != nil {
+		for _, preparedMove := range preparedMoves {
+			results[preparedMove.index] = errors.WithStack(err)
+			for _, duplicateIndex := range duplicateIndices[preparedMove.index] {
+				results[duplicateIndex] = errors.WithStack(err)
+			}
+		}
+		return results
+	}
+	if len(moveErrors) != len(preparedMoves) {
+		err = errors.Errorf("batch move returned %d results for %d objects", len(moveErrors), len(preparedMoves))
+		for _, preparedMove := range preparedMoves {
+			results[preparedMove.index] = errors.WithStack(err)
+			for _, duplicateIndex := range duplicateIndices[preparedMove.index] {
+				results[duplicateIndex] = errors.WithStack(err)
+			}
+		}
+		return results
+	}
+	for index, preparedMove := range preparedMoves {
+		itemErr := errors.WithStack(moveErrors[index])
+		results[preparedMove.index] = itemErr
+		for _, duplicateIndex := range duplicateIndices[preparedMove.index] {
+			results[duplicateIndex] = itemErr
+		}
+		if itemErr != nil {
+			continue
+		}
+		moveCtx := ctx
+		if !preparedMove.shouldHandleHook {
+			moveCtx = context.WithValue(ctx, conf.SkipHookKey, struct{}{})
+		}
+		recordMoveSuccess(moveCtx, storage, preparedMove.srcDirPath, dstDirPath, preparedMove.srcRawObj, preparedMove.srcObj, nil)
+	}
+	return results
 }
 
 func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string) error {
@@ -617,6 +768,98 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 		return errs.NotImplement
 	}
 	return errors.WithStack(err)
+}
+
+func RemoveBatch(ctx context.Context, storage driver.Driver, paths []string) []error {
+	results := make([]error, len(paths))
+	removeIndividually := func() []error {
+		individualResults := make([]error, len(paths))
+		for index, path := range paths {
+			if path == "" {
+				continue
+			}
+			individualResults[index] = Remove(ctx, storage, path)
+			if individualResults[index] != nil {
+				break
+			}
+		}
+		return individualResults
+	}
+	batchRemover, ok := storage.(driver.BatchRemove)
+	if !ok {
+		return removeIndividually()
+	}
+	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
+		return removeIndividually()
+	}
+	type preparedRemove struct {
+		index  int
+		dir    string
+		object model.Obj
+	}
+	preparedRemoves := make([]preparedRemove, 0, len(paths))
+	hasValidationError := false
+	for index, originalPath := range paths {
+		if originalPath == "" {
+			continue
+		}
+		path := utils.FixAndCleanPath(originalPath)
+		if utils.PathEqual(path, "/") {
+			results[index] = errors.New("delete root folder is not allowed")
+			hasValidationError = true
+			continue
+		}
+		rawObj, err := Get(ctx, storage, path, true)
+		if err != nil {
+			if !errs.IsObjectNotFound(err) {
+				results[index] = errors.WithMessage(err, "failed to get object")
+				hasValidationError = true
+			}
+			continue
+		}
+		if model.ObjHasMask(rawObj, model.NoRemove) {
+			results[index] = errors.WithStack(errs.PermissionDenied)
+			hasValidationError = true
+			continue
+		}
+		object := model.UnwrapObjName(rawObj)
+		preparedRemoves = append(preparedRemoves, preparedRemove{
+			index:  index,
+			dir:    stdpath.Dir(path),
+			object: object,
+		})
+	}
+	if len(preparedRemoves) == 0 {
+		return results
+	}
+	if hasValidationError {
+		return removeIndividually()
+	}
+	objects := make([]model.Obj, len(preparedRemoves))
+	for index, preparedRemove := range preparedRemoves {
+		objects[index] = preparedRemove.object
+	}
+	removeErrors, err := batchRemover.RemoveBatch(ctx, objects)
+	if err != nil {
+		for _, preparedRemove := range preparedRemoves {
+			results[preparedRemove.index] = errors.WithStack(err)
+		}
+		return results
+	}
+	if len(removeErrors) != len(preparedRemoves) {
+		err = errors.Errorf("batch remove returned %d results for %d objects", len(removeErrors), len(preparedRemoves))
+		for _, preparedRemove := range preparedRemoves {
+			results[preparedRemove.index] = errors.WithStack(err)
+		}
+		return results
+	}
+	for index, preparedRemove := range preparedRemoves {
+		results[preparedRemove.index] = errors.WithStack(removeErrors[index])
+		if removeErrors[index] == nil {
+			Cache.removeDirectoryObject(storage, preparedRemove.dir, preparedRemove.object)
+		}
+	}
+	return results
 }
 
 func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file model.FileStreamer, up driver.UpdateProgress) error {

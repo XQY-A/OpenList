@@ -1,0 +1,170 @@
+package op
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+)
+
+type batchOperationTestDriver struct {
+	storage            model.Storage
+	objects            map[string]model.Obj
+	moveBatchResults   []error
+	moveRequestError   error
+	removeBatchResults []error
+	removeRequestError error
+	moveBatchIDs       []string
+	removeBatchIDs     []string
+	singleMoveCalls    int
+	singleRemoveCalls  int
+}
+
+type batchOperationSingleProvider struct {
+	driver.Driver
+	inner *batchOperationTestDriver
+}
+
+func (d *batchOperationSingleProvider) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
+	return d.inner.Move(ctx, srcObj, dstDir)
+}
+
+func (d *batchOperationSingleProvider) Remove(ctx context.Context, obj model.Obj) error {
+	return d.inner.Remove(ctx, obj)
+}
+
+func (d *batchOperationSingleProvider) Get(ctx context.Context, path string) (model.Obj, error) {
+	return d.inner.Get(ctx, path)
+}
+
+func (d *batchOperationTestDriver) Config() driver.Config {
+	return driver.Config{NoCache: true}
+}
+
+func (d *batchOperationTestDriver) GetStorage() *model.Storage {
+	return &d.storage
+}
+
+func (d *batchOperationTestDriver) SetStorage(storage model.Storage) {
+	d.storage = storage
+}
+
+func (d *batchOperationTestDriver) GetAddition() driver.Additional {
+	return nil
+}
+
+func (d *batchOperationTestDriver) Init(context.Context) error {
+	return nil
+}
+
+func (d *batchOperationTestDriver) Drop(context.Context) error {
+	return nil
+}
+
+func (d *batchOperationTestDriver) List(context.Context, model.Obj, model.ListArgs) ([]model.Obj, error) {
+	return nil, nil
+}
+
+func (d *batchOperationTestDriver) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	return nil, nil
+}
+
+func (d *batchOperationTestDriver) Get(_ context.Context, path string) (model.Obj, error) {
+	object, ok := d.objects[path]
+	if !ok {
+		return nil, errs.ObjectNotFound
+	}
+	return object, nil
+}
+
+func (d *batchOperationTestDriver) Move(context.Context, model.Obj, model.Obj) error {
+	d.singleMoveCalls++
+	return nil
+}
+
+func (d *batchOperationTestDriver) MoveBatch(_ context.Context, srcObjs []model.Obj, _ model.Obj) ([]error, error) {
+	for _, object := range srcObjs {
+		d.moveBatchIDs = append(d.moveBatchIDs, object.GetID())
+	}
+	return d.moveBatchResults, d.moveRequestError
+}
+
+func (d *batchOperationTestDriver) Remove(context.Context, model.Obj) error {
+	d.singleRemoveCalls++
+	return nil
+}
+
+func (d *batchOperationTestDriver) RemoveBatch(_ context.Context, objects []model.Obj) ([]error, error) {
+	for _, object := range objects {
+		d.removeBatchIDs = append(d.removeBatchIDs, object.GetID())
+	}
+	return d.removeBatchResults, d.removeRequestError
+}
+
+func newBatchOperationTestDriver() *batchOperationTestDriver {
+	return &batchOperationTestDriver{
+		storage: model.Storage{MountPath: "/batch-test"},
+		objects: map[string]model.Obj{
+			"/destination":   &model.Object{ID: "destination", Name: "destination", IsFolder: true},
+			"/source/first":  &model.Object{ID: "first", Name: "first"},
+			"/source/second": &model.Object{ID: "second", Name: "second"},
+		},
+	}
+}
+
+func TestMoveBatchMapsPartialResultToDuplicateIDs(t *testing.T) {
+	d := newBatchOperationTestDriver()
+	d.moveBatchResults = []error{errors.New("mock partial failure"), nil}
+	results := MoveBatch(context.Background(), d, []string{"/source/first", "/source/second", "/source/first"}, "/destination", []bool{true, true, true})
+	if len(results) != 3 || results[0] == nil || results[1] != nil || results[2] == nil {
+		t.Fatalf("MoveBatch() results = %#v, want the duplicate ID to share the first result", results)
+	}
+	if len(d.moveBatchIDs) != 2 || d.moveBatchIDs[0] != "first" || d.moveBatchIDs[1] != "second" {
+		t.Fatalf("MoveBatch() submitted IDs = %#v, want stable deduplicated IDs", d.moveBatchIDs)
+	}
+}
+
+func TestMoveBatchStopsBeforeSubmittingAfterValidationError(t *testing.T) {
+	d := newBatchOperationTestDriver()
+	locked := &model.Object{ID: "locked", Name: "locked", Mask: model.NoMove}
+	d.objects["/source/locked"] = locked
+	results := MoveBatch(context.Background(), d, []string{"/source/locked", "/source/second"}, "/destination", nil)
+	if len(results) != 2 || results[0] == nil || results[1] != nil {
+		t.Fatalf("MoveBatch() results = %#v, want the first validation error and no later attempt", results)
+	}
+	if len(d.moveBatchIDs) != 0 || d.singleMoveCalls != 0 {
+		t.Fatalf("move calls = (batch %#v, single %d), want no submitted objects", d.moveBatchIDs, d.singleMoveCalls)
+	}
+}
+
+func TestRemoveBatchStopsBeforeSubmittingAfterValidationError(t *testing.T) {
+	d := newBatchOperationTestDriver()
+	locked := &model.Object{ID: "locked", Name: "locked", Mask: model.NoRemove}
+	d.objects["/source/locked"] = locked
+	results := RemoveBatch(context.Background(), d, []string{"/source/locked", "/source/second"})
+	if len(results) != 2 || results[0] == nil || results[1] != nil {
+		t.Fatalf("RemoveBatch() results = %#v, want the first validation error and no later attempt", results)
+	}
+	if len(d.removeBatchIDs) != 0 || d.singleRemoveCalls != 0 {
+		t.Fatalf("remove calls = (batch %#v, single %d), want no submitted objects", d.removeBatchIDs, d.singleRemoveCalls)
+	}
+}
+
+func TestBatchOperationsFallBackForDriversWithoutBatchCapabilities(t *testing.T) {
+	inner := newBatchOperationTestDriver()
+	d := &batchOperationSingleProvider{Driver: inner, inner: inner}
+	moveResults := MoveBatch(context.Background(), d, []string{"/source/first", "/source/second"}, "/destination", []bool{true, true})
+	if len(moveResults) != 2 || moveResults[0] != nil || moveResults[1] != nil {
+		t.Fatalf("MoveBatch() fallback results = %#v, want both single moves to succeed", moveResults)
+	}
+	removeResults := RemoveBatch(context.Background(), d, []string{"/source/first", "/source/second"})
+	if len(removeResults) != 2 || removeResults[0] != nil || removeResults[1] != nil {
+		t.Fatalf("RemoveBatch() fallback results = %#v, want both single removes to succeed", removeResults)
+	}
+	if inner.singleMoveCalls != 2 || inner.singleRemoveCalls != 2 || len(inner.moveBatchIDs) != 0 || len(inner.removeBatchIDs) != 0 {
+		t.Fatalf("calls = move %d, remove %d, batch move %#v, batch remove %#v", inner.singleMoveCalls, inner.singleRemoveCalls, inner.moveBatchIDs, inner.removeBatchIDs)
+	}
+}

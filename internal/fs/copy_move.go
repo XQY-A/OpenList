@@ -261,6 +261,63 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath, ds
 	return t, nil
 }
 
+type BatchMoveResult struct {
+	Task task.TaskExtensionInfo
+	Err  error
+}
+
+func MoveBatch(ctx context.Context, srcPaths []string, dstDirPath string, skipHooks []bool) []BatchMoveResult {
+	results := make([]BatchMoveResult, len(srcPaths))
+	moveIndividually := func() []BatchMoveResult {
+		for index, srcPath := range srcPaths {
+			if srcPath == "" {
+				continue
+			}
+			moveCtx := ctx
+			if index < len(skipHooks) && skipHooks[index] {
+				moveCtx = context.WithValue(ctx, conf.SkipHookKey, struct{}{})
+			}
+			results[index].Task, results[index].Err = Move(moveCtx, srcPath, dstDirPath)
+			if results[index].Err != nil {
+				break
+			}
+		}
+		return results
+	}
+	moveCount := 0
+	for _, srcPath := range srcPaths {
+		if srcPath != "" {
+			moveCount++
+		}
+	}
+	if moveCount < 2 {
+		return moveIndividually()
+	}
+	dstStorage, dstActualPath, err := op.GetStorageAndActualPath(dstDirPath)
+	if err != nil {
+		return moveIndividually()
+	}
+	actualPaths := make([]string, len(srcPaths))
+	for index, srcPath := range srcPaths {
+		if srcPath == "" {
+			continue
+		}
+		srcStorage, srcActualPath, err := op.GetStorageAndActualPath(srcPath)
+		if err != nil || srcStorage.GetStorage() != dstStorage.GetStorage() {
+			return moveIndividually()
+		}
+		actualPaths[index] = srcActualPath
+	}
+	if _, ok := dstStorage.(driver.BatchMove); !ok {
+		return moveIndividually()
+	}
+	moveErrors := op.MoveBatch(ctx, dstStorage, actualPaths, dstActualPath, skipHooks)
+	for index, err := range moveErrors {
+		results[index].Err = err
+	}
+	return results
+}
+
 func (t *FileTransferTask) RunWithNextTaskCallback(f func(nextTask *FileTransferTask) error) error {
 	t.Status = "getting src object"
 	srcObj, err := op.Get(t.Ctx(), t.SrcStorage, t.SrcActualPath)
