@@ -22,12 +22,39 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/OpenListTeam/tache"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
+// Other tests in this package replace the global db with short-lived in-memory
+// SQLite databases. Keep one schema-backed database open for the 115 handler
+// fixtures so they never query a dropped in-memory schema.
+var handles115TestDB *gorm.DB
+
+func activate115TestDB(t *testing.T) {
+	t.Helper()
+	if handles115TestDB == nil {
+		database, err := gorm.Open(sqlite.Open("file:openlist-handles-115?mode=memory&cache=shared"), &gorm.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqlDB, err := database.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+		handles115TestDB = database
+	}
+	if db.GetDb() != handles115TestDB {
+		db.Init(handles115TestDB)
+	}
+}
+
 func setup115AddDownload(t *testing.T, downloadTool tool.Tool) (string, *tache.Manager[*tool.DownloadTask]) {
 	t.Helper()
+	activate115TestDB(t)
 	addition, err := json.Marshal(map[string]string{"root_folder_path": t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
