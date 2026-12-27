@@ -120,6 +120,14 @@ type OfflineTaskRejectedError struct {
 	Err error
 }
 
+type OfflineAddReceipt struct {
+	State    *bool  `json:"state"`
+	Code     int64  `json:"code"`
+	Message  string `json:"message"`
+	InfoHash string `json:"info_hash"`
+	URL      string `json:"url"`
+}
+
 func (e *OfflineTaskRejectedError) Error() string { return e.Err.Error() }
 func (e *OfflineTaskRejectedError) Unwrap() error { return e.Err }
 
@@ -205,37 +213,23 @@ func (d *Open115) AddOfflineTaskForAccount(ctx context.Context, accountID, uri s
 	return d.addOfflineTask(ctx, uri, dstDir)
 }
 
+func (d *Open115) AddOfflineTasksForAccount(ctx context.Context, accountID string, uris []string, dstDir model.Obj) ([]OfflineAddReceipt, error) {
+	if err := d.offlineMu.RLock(ctx); err != nil {
+		return nil, &OfflineTaskRejectedError{Err: err}
+	}
+	defer d.offlineMu.RUnlock()
+	if err := d.checkOfflineAccount(accountID); err != nil {
+		return nil, &OfflineTaskRejectedError{Err: err}
+	}
+	if len(uris) < 2 {
+		return nil, &OfflineTaskRejectedError{Err: errors.New("at least two offline URLs are required")}
+	}
+	return d.addOfflineTaskURIs(ctx, uris, dstDir)
+}
+
 func (d *Open115) addOfflineTask(ctx context.Context, uri string, dstDir model.Obj) (string, error) {
-	if strings.TrimSpace(uri) == "" || strings.ContainsAny(uri, "\r\n") {
-		return "", &OfflineTaskRejectedError{Err: errors.New("exactly one offline URL is required")}
-	}
-	if dstDir == nil || dstDir.GetID() == "" {
-		return "", &OfflineTaskRejectedError{Err: errors.New("offline download directory ID is required")}
-	}
-	if err := ctx.Err(); err != nil {
-		return "", &OfflineTaskRejectedError{Err: err}
-	}
-	if err := d.WaitLimit(ctx); err != nil {
-		return "", &OfflineTaskRejectedError{Err: err}
-	}
-	// Pointer fields distinguish an explicit refusal from a malformed zero-value
-	// item. The SDK's bulk helper discards these individual failure receipts.
-	var receipts []struct {
-		State    *bool  `json:"state"`
-		Code     int64  `json:"code"`
-		Message  string `json:"message"`
-		InfoHash string `json:"info_hash"`
-		URL      string `json:"url"`
-	}
-	_, err := d.client.AuthRequest(ctx, sdk.ApiAddOffline, http.MethodPost, &receipts, sdk.ReqWithForm(sdk.Form{
-		"urls":       uri,
-		"wp_path_id": dstDir.GetID(),
-	}))
+	receipts, err := d.addOfflineTaskURIs(ctx, []string{uri}, dstDir)
 	if err != nil {
-		var refusal *sdk.Error
-		if errors.As(err, &refusal) && refusal.Code != 0 {
-			return "", &OfflineTaskRejectedError{Err: err}
-		}
 		return "", err
 	}
 	if len(receipts) != 1 {
@@ -254,6 +248,39 @@ func (d *Open115) addOfflineTask(ctx context.Context, uri string, dstDir model.O
 		return "", &OfflineTaskRejectedError{Err: fmt.Errorf("115 Open rejected the offline task (code %d): %s", receipt.Code, receipt.Message)}
 	}
 	return "", errors.New("115 Open did not return an accepted offline task hash; submission outcome is unknown")
+}
+
+func (d *Open115) addOfflineTaskURIs(ctx context.Context, uris []string, dstDir model.Obj) ([]OfflineAddReceipt, error) {
+	if len(uris) == 0 {
+		return nil, &OfflineTaskRejectedError{Err: errors.New("offline download URLs are required")}
+	}
+	for _, uri := range uris {
+		if strings.TrimSpace(uri) == "" || strings.ContainsAny(uri, "\r\n") {
+			return nil, &OfflineTaskRejectedError{Err: errors.New("offline URLs must be non-empty single lines")}
+		}
+	}
+	if dstDir == nil || dstDir.GetID() == "" {
+		return nil, &OfflineTaskRejectedError{Err: errors.New("offline download directory ID is required")}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, &OfflineTaskRejectedError{Err: err}
+	}
+	if err := d.WaitLimit(ctx); err != nil {
+		return nil, &OfflineTaskRejectedError{Err: err}
+	}
+	var receipts []OfflineAddReceipt
+	_, err := d.client.AuthRequest(ctx, sdk.ApiAddOffline, http.MethodPost, &receipts, sdk.ReqWithForm(sdk.Form{
+		"urls":       strings.Join(uris, "\n"),
+		"wp_path_id": dstDir.GetID(),
+	}))
+	if err != nil {
+		var refusal *sdk.Error
+		if errors.As(err, &refusal) && refusal.Code != 0 {
+			return nil, &OfflineTaskRejectedError{Err: err}
+		}
+		return nil, err
+	}
+	return receipts, nil
 }
 
 func (d *Open115) DeleteOfflineTask(ctx context.Context, infoHash string, deleteFiles bool) error {

@@ -55,6 +55,44 @@ func SaveOfflineDownload115Task(t *model.OfflineDownload115Task) error {
 	return nil
 }
 
+func ResizeOfflineDownload115Batch(batchID string, size int) error {
+	if batchID == "" || size < 0 {
+		return errors.New("115 Open offline download batch identity is invalid")
+	}
+	return errors.WithStack(db.Transaction(func(tx *gorm.DB) error {
+		updates := map[string]interface{}{"updated_at": time.Now()}
+		if size == 0 {
+			updates["batch_id"] = ""
+			updates["batch_index"] = 0
+			updates["batch_size"] = 0
+		} else {
+			updates["batch_size"] = size
+		}
+		result := tx.Model(&model.OfflineDownload115Task{}).
+			Where("batch_id = ? AND deleted_at IS NULL", batchID).
+			Updates(updates)
+		return result.Error
+	}))
+}
+
+func SetOfflineDownload115BatchTransferState(batchID, state string) error {
+	if batchID == "" || state == "" {
+		return errors.New("115 Open offline download batch transfer state is invalid")
+	}
+	return errors.WithStack(db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&model.OfflineDownload115Task{}).
+			Where("batch_id = ? AND deleted_at IS NULL", batchID).
+			Updates(map[string]interface{}{"batch_transfer_state": state, "updated_at": time.Now()})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return errors.New("115 Open offline download batch no longer has visible tasks")
+		}
+		return nil
+	}))
+}
+
 // GetOfflineDownload115Task includes tombstones for deletion and migration
 // checks. Use GetOfflineDownload115Tasks when restoring the visible task list.
 func GetOfflineDownload115Task(taskID string) (*model.OfflineDownload115Task, error) {

@@ -47,6 +47,18 @@ type AddURLArgs struct {
 }
 
 func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, error) {
+	created, err := NewDownloadTask(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	if err := PersistDownloadTask(created); err != nil {
+		return nil, err
+	}
+	DownloadTaskManager.Add(created)
+	return created, nil
+}
+
+func NewDownloadTask(ctx context.Context, args *AddURLArgs) (*DownloadTask, error) {
 	// check storage
 	storage, dstDirActualPath, err := op.GetStorageAndActualPath(args.DstDirPath)
 	if err != nil {
@@ -124,11 +136,7 @@ func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, erro
 			tempDir = filepath.Join(setting.GetStr(conf.Pan115TempDir), uid)
 		}
 	case "115 Open":
-		if _, ok := storage.(*_115_open.Open115); ok {
-			tempDir = args.DstDirPath
-		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.Pan115OpenTempDir), uid)
-		}
+		tempDir = open115TempDir(storage, args.DstDirPath, uid)
 	case "123 Open":
 		if _, ok := storage.(*_123_open.Open123); ok && dstDirActualPath != "/" {
 			// directly offline downloading to the root path is not allowed via 123 open platform
@@ -193,12 +201,34 @@ func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, erro
 		tool:         tool,
 	}
 	if t.Is115Open() {
-		if err := t.init115(uid); err != nil {
-			return nil, err
-		}
+		t.SetID(uid)
 	}
-	DownloadTaskManager.Add(t)
 	return t, nil
+}
+
+func open115TempDir(storage driver.Driver, destinationPath, taskID string) string {
+	if _, ok := storage.(*_115_open.Open115); ok {
+		return destinationPath
+	}
+	return filepath.Join(setting.GetStr(conf.Pan115OpenTempDir), taskID)
+}
+
+func PersistDownloadTask(download *DownloadTask) error {
+	if download == nil {
+		return errors.New("offline download task is required")
+	}
+	if download.Is115Open() {
+		return download.init115(download.GetID())
+	}
+	return nil
+}
+
+func EnqueueDownloadTask(download *DownloadTask) error {
+	if download == nil {
+		return errors.New("offline download task is required")
+	}
+	DownloadTaskManager.Add(download)
+	return nil
 }
 
 func tryPutUrl(ctx context.Context, path, urlStr string) error {

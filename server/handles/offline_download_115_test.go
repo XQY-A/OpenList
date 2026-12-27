@@ -8,13 +8,17 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/offline_download/tool"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/OpenListTeam/tache"
 	"github.com/gin-gonic/gin"
@@ -209,6 +213,376 @@ func Test115AddDownloadBatchResults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type addOfflineBatch115Tool struct {
+	settingsTool
+	mu           sync.Mutex
+	preparedPath string
+	urls         []string
+	batchCalls   atomic.Int32
+	lookups      atomic.Int32
+	submitted    chan struct{}
+	submitOnce   sync.Once
+}
+
+type addOfflineBatchDrainTool struct {
+	settingsTool
+	drained chan struct{}
+}
+
+func (f *addOfflineBatchDrainTool) Run(*tool.DownloadTask) error {
+	close(f.drained)
+	return errors.New("offline batch test queue drained")
+}
+
+func (f *addOfflineBatch115Tool) Prepare(ctx context.Context, path string) (*tool.Open115Submission, error) {
+	storage, actualPath, err := op.GetStorageAndActualPath(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := op.MakeDir(ctx, storage, actualPath); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.preparedPath = path
+	f.mu.Unlock()
+	reference := tool.Open115Reference{StorageID: 99115, AccountID: "same-account"}
+	return &tool.Open115Submission{
+		Reference: reference,
+		Submit: func(context.Context, string) (string, error) {
+			return "", errors.New("single task submission was used for a batch")
+		},
+		SubmitBatch: func(_ context.Context, urls []string) ([]tool.Open115Receipt, error) {
+			f.batchCalls.Add(1)
+			f.mu.Lock()
+			f.urls = append([]string(nil), urls...)
+			f.mu.Unlock()
+			f.submitOnce.Do(func() { close(f.submitted) })
+			receipts := make([]tool.Open115Receipt, 0, len(urls))
+			for index := len(urls) - 1; index >= 0; index-- {
+				accepted := true
+				receipts = append(receipts, tool.Open115Receipt{
+					State: &accepted, InfoHash: "batch-hash-" + urls[index][len(urls[index])-2:], URL: urls[index],
+				})
+			}
+			return receipts, nil
+		},
+	}, nil
+}
+
+func (f *addOfflineBatch115Tool) ValidateReference(tool.Open115Reference) error { return nil }
+func (f *addOfflineBatch115Tool) Delete(context.Context, tool.Open115Reference, bool) error {
+	return nil
+}
+func (f *addOfflineBatch115Tool) Lookup(context.Context, tool.Open115Reference) (*tool.Open115TaskStatus, error) {
+	f.lookups.Add(1)
+	return &tool.Open115TaskStatus{
+		Status: tool.Status{Progress: 10, Status: "running"}, State: 1,
+	}, nil
+}
+
+func Test115AddDownloadBatchUsesOneMapped115Submission(t *testing.T) {
+	cloud := &addOfflineBatch115Tool{
+		settingsTool: settingsTool{name: tool.Open115Name}, submitted: make(chan struct{}),
+	}
+	mount, manager := setup115AddDownload(t, cloud)
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}}); err != nil {
+			t.Errorf("restore 115 Open temporary directory: %v", err)
+		}
+	})
+	owner := &model.User{ID: 101, Username: "batch owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	urls := make([]string, 30)
+	for index := range urls {
+		urls[index] = "magnet:?xt=urn:btih:" + string(rune('a'+index/26)) + string(rune('a'+index%26))
+	}
+	result := requestAddDownload(t, owner, AddOfflineDownloadReq{
+		Urls: urls, Path: mount, Tool: tool.Open115Name, DeletePolicy: string(tool.DeleteNever),
+	})
+	if result.Code != 200 {
+		t.Fatalf("batch add response = %#v", result)
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(result.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	var taskInfos []map[string]json.RawMessage
+	if err := json.Unmarshal(data["tasks"], &taskInfos); err != nil {
+		t.Fatal(err)
+	}
+	var rawResults []map[string]json.RawMessage
+	if err := json.Unmarshal(data["results"], &rawResults); err != nil {
+		t.Fatal(err)
+	}
+	if len(taskInfos) != len(urls) || len(rawResults) != len(urls) {
+		t.Fatalf("batch response has %d tasks and %d item results", len(taskInfos), len(rawResults))
+	}
+	manager.SetWorkersNumActive(4)
+	manager.Start()
+	select {
+	case <-cloud.submitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("115 Open batch was not submitted")
+	}
+	if cloud.batchCalls.Load() != 1 {
+		t.Fatalf("115 batch submissions = %d, want one", cloud.batchCalls.Load())
+	}
+	cloud.mu.Lock()
+	gotPath := cloud.preparedPath
+	gotURLs := append([]string(nil), cloud.urls...)
+	cloud.mu.Unlock()
+	if !strings.HasPrefix(gotPath, mount+"/") || gotPath == mount || len(gotURLs) != len(urls) {
+		t.Fatalf("prepared path = %q, submitted %d URLs", gotPath, len(gotURLs))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		allAccepted := true
+		for _, raw := range rawResults {
+			var taskID string
+			if err := json.Unmarshal(raw["task_id"], &taskID); err != nil {
+				t.Fatal(err)
+			}
+			record, err := db.GetOfflineDownload115Task(taskID)
+			if err != nil || record.SubmissionState != tool.SubmissionAccepted {
+				allAccepted = false
+				break
+			}
+		}
+		if allAccepted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("all 30 cloud receipts were not persisted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ids := make(map[string]bool, len(urls))
+	for index, raw := range rawResults {
+		var itemIndex int
+		var taskID string
+		var itemError string
+		if err := json.Unmarshal(raw["index"], &itemIndex); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw["task_id"], &taskID); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw["error"], &itemError); err != nil && len(raw["error"]) != 0 {
+			t.Fatal(err)
+		}
+		if itemIndex != index || itemError != "" || taskID == "" || ids[taskID] {
+			t.Fatalf("input result %d has index=%d task_id=%q error=%q", index, itemIndex, taskID, itemError)
+		}
+		ids[taskID] = true
+		record, err := db.GetOfflineDownload115Task(taskID)
+		if err != nil || record.BatchID == "" || record.BatchSize != len(urls) || record.BatchIndex != index || record.SubmissionState != tool.SubmissionAccepted || record.InfoHash != "batch-hash-"+urls[index][len(urls[index])-2:] {
+			t.Fatalf("input %d durable task = %+v, error = %v", index, record, err)
+		}
+	}
+	manager.CancelAll()
+	drainTool := &addOfflineBatchDrainTool{
+		settingsTool: settingsTool{name: "offline-batch-drain-" + uuid.NewString()}, drained: make(chan struct{}),
+	}
+	previousDrain, hadDrain := tool.Tools[drainTool.Name()]
+	tool.Tools[drainTool.Name()] = drainTool
+	queuedDrain := &tool.DownloadTask{Toolname: drainTool.Name()}
+	manager.Add(queuedDrain)
+	select {
+	case <-drainTool.drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled offline batch workers did not drain")
+	}
+	manager.Pause()
+	manager.Remove(queuedDrain.GetID())
+	if hadDrain {
+		tool.Tools[drainTool.Name()] = previousDrain
+	} else {
+		delete(tool.Tools, drainTool.Name())
+	}
+}
+
+func Test115AddDownloadSingleURLKeepsIndependentTask(t *testing.T) {
+	mount, manager := setup115AddDownload(t, &settingsTool{name: tool.Open115Name})
+	owner := &model.User{ID: 101, Username: "single owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	result := requestAddDownload(t, owner, AddOfflineDownloadReq{
+		Urls: []string{"magnet:?xt=urn:btih:single"}, Path: mount, Tool: tool.Open115Name,
+	})
+	if result.Code != 200 || len(manager.GetAll()) != 1 {
+		t.Fatalf("single URL response = %#v, tasks = %d", result, len(manager.GetAll()))
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(result.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	var results []map[string]json.RawMessage
+	if err := json.Unmarshal(data["results"], &results); err != nil || len(results) != 1 {
+		t.Fatalf("single URL item results = %s, error = %v", data["results"], err)
+	}
+	var index int
+	var taskID string
+	if err := json.Unmarshal(results[0]["index"], &index); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(results[0]["task_id"], &taskID); err != nil {
+		t.Fatal(err)
+	}
+	record, err := db.GetOfflineDownload115Task(taskID)
+	if index != 0 || err != nil || record.BatchID != "" || record.BatchSize != 0 {
+		t.Fatalf("single URL durable task = %+v, index=%d, error=%v", record, index, err)
+	}
+}
+
+func Test115AddDownloadKeepsRequestBatchesSeparate(t *testing.T) {
+	mount, manager := setup115AddDownload(t, &settingsTool{name: tool.Open115Name})
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}}); err != nil {
+			t.Errorf("restore 115 Open temporary directory: %v", err)
+		}
+	})
+	owner := &model.User{ID: 101, Username: "batch owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	var batchIDs []string
+	for _, urls := range [][]string{{"magnet:first-a", "magnet:first-b"}, {"magnet:second-a", "magnet:second-b"}} {
+		response := requestAddDownload(t, owner, AddOfflineDownloadReq{Urls: urls, Path: mount, Tool: tool.Open115Name})
+		var data map[string]json.RawMessage
+		if err := json.Unmarshal(response.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		var results []map[string]json.RawMessage
+		if err := json.Unmarshal(data["results"], &results); err != nil || len(results) != len(urls) {
+			t.Fatalf("request item results = %s, error = %v", data["results"], err)
+		}
+		for _, item := range results {
+			var taskID string
+			if err := json.Unmarshal(item["task_id"], &taskID); err != nil {
+				t.Fatal(err)
+			}
+			record, err := db.GetOfflineDownload115Task(taskID)
+			if err != nil || record.BatchSize != 2 {
+				t.Fatalf("request task = %+v, error = %v", record, err)
+			}
+			batchIDs = append(batchIDs, record.BatchID)
+		}
+	}
+	if len(manager.GetAll()) != 4 || batchIDs[0] != batchIDs[1] || batchIDs[2] != batchIDs[3] || batchIDs[0] == batchIDs[2] {
+		t.Fatalf("request groups crossed: tasks=%d batch IDs=%v", len(manager.GetAll()), batchIDs)
+	}
+}
+
+func Test115AddDownloadDuplicateMagnetsStayIndependentlyTracked(t *testing.T) {
+	mount, manager := setup115AddDownload(t, &settingsTool{name: tool.Open115Name})
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}}); err != nil {
+			t.Errorf("restore 115 Open temporary directory: %v", err)
+		}
+	})
+	owner := &model.User{ID: 101, Username: "duplicate owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	response := requestAddDownload(t, owner, AddOfflineDownloadReq{
+		Urls: []string{"magnet:?xt=urn:btih:duplicate", "magnet:?xt=urn:btih:duplicate"}, Path: mount, Tool: tool.Open115Name,
+	})
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(response.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	var results []map[string]json.RawMessage
+	if err := json.Unmarshal(data["results"], &results); err != nil || len(results) != 2 || len(manager.GetAll()) != 2 {
+		t.Fatalf("duplicate magnet results = %s, error = %v, tasks = %d", data["results"], err, len(manager.GetAll()))
+	}
+	var firstID, secondID string
+	if err := json.Unmarshal(results[0]["task_id"], &firstID); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(results[1]["task_id"], &secondID); err != nil {
+		t.Fatal(err)
+	}
+	first, firstErr := db.GetOfflineDownload115Task(firstID)
+	second, secondErr := db.GetOfflineDownload115Task(secondID)
+	if firstErr != nil || secondErr != nil || first.BatchID != "" || second.BatchID != "" || first.TaskID == second.TaskID {
+		t.Fatalf("duplicate tasks were grouped: first=%+v (%v), second=%+v (%v)", first, firstErr, second, secondErr)
+	}
+}
+
+func Test115AddDownloadBatchesEligibleMagnetsAroundExceptions(t *testing.T) {
+	cloud := &addOfflineBatch115Tool{
+		settingsTool: settingsTool{name: tool.Open115Name}, submitted: make(chan struct{}),
+	}
+	mount, manager := setup115AddDownload(t, cloud)
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}}); err != nil {
+			t.Errorf("restore 115 Open temporary directory: %v", err)
+		}
+	})
+	owner := &model.User{ID: 101, Username: "mixed owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	urls := []string{
+		"magnet:?xt=urn:btih:unique-one",
+		"magnet:?xt=urn:btih:duplicate",
+		"https://example.invalid/archive.torrent",
+		"magnet:?xt=urn:btih:unique-two",
+		"magnet:?xt=urn:btih:duplicate",
+	}
+	response := requestAddDownload(t, owner, AddOfflineDownloadReq{Urls: urls, Path: mount, Tool: tool.Open115Name})
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(response.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	var results []map[string]json.RawMessage
+	if err := json.Unmarshal(data["results"], &results); err != nil || len(results) != len(urls) || len(manager.GetAll()) != len(urls) {
+		t.Fatalf("mixed request results = %s, error = %v, tasks = %d", data["results"], err, len(manager.GetAll()))
+	}
+	batchIDs := make(map[string]int)
+	for _, item := range results {
+		var taskID string
+		if err := json.Unmarshal(item["task_id"], &taskID); err != nil {
+			t.Fatal(err)
+		}
+		record, err := db.GetOfflineDownload115Task(taskID)
+		if record.BatchID != "" {
+			if err != nil {
+				t.Fatalf("batch task = %+v, error = %v", record, err)
+			}
+			batchIDs[record.BatchID]++
+		}
+	}
+	if len(batchIDs) != 1 {
+		t.Fatalf("eligible magnets were not isolated into one batch: %v", batchIDs)
+	}
+	for _, size := range batchIDs {
+		if size != 2 {
+			t.Fatalf("batch contains %d tasks, want only the two unique magnets", size)
+		}
 	}
 }
 

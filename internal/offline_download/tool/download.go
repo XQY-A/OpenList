@@ -42,6 +42,10 @@ type DownloadTask struct {
 	cancel                 context.CancelFunc
 	persistErr             error
 	open115                *model.OfflineDownload115Task
+	open115BatchID         string
+	open115BatchIndex      int
+	open115BatchSize       int
+	open115Batch           *open115Batch
 	open115Store           offline115Store
 	cloudName              string
 	cloudAddTime           int64
@@ -213,6 +217,9 @@ func (t *DownloadTask) Update() (bool, error) {
 }
 
 func (t *DownloadTask) Transfer() error {
+	if t.Is115Open() && t.open115Batch != nil && t.TempDir != t.DstDirPath {
+		return t.open115Batch.transferCompleted(t)
+	}
 	toolName := t.tool.Name()
 	if toolName == "115 Cloud" || toolName == "115 Open" || toolName == "123 Open" || toolName == "123Pan" || toolName == "PikPak" || toolName == "Thunder" || toolName == "ThunderX" || toolName == "ThunderBrowser" || toolName == "GuangYaPan" {
 		// 如果不是直接下载到目标路径，则进行转存

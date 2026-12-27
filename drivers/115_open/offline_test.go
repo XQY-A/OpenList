@@ -106,6 +106,71 @@ func TestAddOfflineTaskTransportErrorIsUnknown(t *testing.T) {
 	}
 }
 
+func TestAddOfflineTasksForAccountReceipts(t *testing.T) {
+	uris := make([]string, 30)
+	for index := range uris {
+		uris[index] = fmt.Sprintf("magnet:?xt=urn:btih:%02d", index)
+	}
+	var calls atomic.Int32
+	d := newOfflineTestDriver(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPost || r.URL.String() != sdk.ApiAddOffline {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.Form.Get("urls"); got != strings.Join(uris, "\n") {
+			t.Errorf("submitted URLs do not preserve the batch inputs: %q", got)
+		}
+		if got := r.Form.Get("wp_path_id"); got != "987" {
+			t.Errorf("destination ID = %q, want 987", got)
+		}
+		response := make([]map[string]any, 0, len(uris))
+		for index := len(uris) - 1; index >= 0; index-- {
+			state := index != 12
+			item := map[string]any{"state": state, "url": uris[index]}
+			if state {
+				item["info_hash"] = fmt.Sprintf("cloud-hash-%02d", index)
+			} else {
+				item["code"] = 10008
+				item["message"] = "rejected"
+			}
+			response = append(response, item)
+		}
+		body, err := json.Marshal(map[string]any{"state": true, "data": response})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write(body)
+	})
+	receipts, err := d.AddOfflineTasksForAccount(context.Background(), "12345", uris, &model.Object{ID: "987", IsFolder: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 || len(receipts) != len(uris) {
+		t.Fatalf("request count = %d, receipts = %d; want one request and 30 receipts", calls.Load(), len(receipts))
+	}
+	if receipts[0].URL != uris[29] || receipts[0].InfoHash != "cloud-hash-29" || receipts[17].State == nil || *receipts[17].State || receipts[17].URL != uris[12] || receipts[17].Code != 10008 {
+		t.Fatalf("out-of-order partial receipt was not retained: first=%+v rejected=%+v", receipts[0], receipts[17])
+	}
+}
+
+func TestAddOfflineTasksForAccountTransportErrorIsUnknown(t *testing.T) {
+	var calls atomic.Int32
+	d := newOfflineTestDriver(nil)
+	lostReceipt := errors.New("connection closed after request")
+	d.client.SetHttpClient(&http.Client{Transport: offlineTestTransport(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, lostReceipt
+	})})
+	_, err := d.AddOfflineTasksForAccount(context.Background(), "12345", []string{"magnet:first", "magnet:second"}, &model.Object{ID: "987", IsFolder: true})
+	var rejected *OfflineTaskRejectedError
+	if !errors.Is(err, lostReceipt) || errors.As(err, &rejected) || calls.Load() != 1 {
+		t.Fatalf("transport failure classification = %v, rejected=%v, calls=%d", err, rejected != nil, calls.Load())
+	}
+}
+
 func TestAddOfflineTaskValidationDoesNotSend(t *testing.T) {
 	d := newOfflineTestDriver(func(http.ResponseWriter, *http.Request) { t.Fatal("invalid task was sent") })
 	canceled, cancel := context.WithCancel(context.Background())

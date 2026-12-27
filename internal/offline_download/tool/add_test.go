@@ -84,3 +84,10 @@ func TestNativeToolName(t *testing.T) {
 		})
 	}
 }
+
+func TestOpen115DirectDestinationWithoutConfiguredTemporaryDirectory(t *testing.T) {
+	const destination = "/115/series/season-1"
+	if got := open115TempDir(&_115_open.Open115{}, destination, "task-id"); got != destination {
+		t.Fatalf("115 Open direct destination = %q, want %q", got, destination)
+	}
+}

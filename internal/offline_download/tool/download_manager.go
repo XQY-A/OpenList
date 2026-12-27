@@ -40,6 +40,9 @@ func NewDownloadTaskManager(workers, maxRetry int, persistent bool) (*tache.Mana
 		seen[download.GetID()] = struct{}{}
 		downloads = append(downloads, download)
 	}
+	if err := restore115Batches(downloads); err != nil {
+		return nil, err
+	}
 	if persistent {
 		for _, download := range ordinary {
 			id := download.GetID()
@@ -178,6 +181,7 @@ func restore115Download(record model.OfflineDownload115Task) (*DownloadTask, err
 		Url: snapshot.URL, DstDirPath: snapshot.DstDirPath, TempDir: snapshot.TempDir,
 		DeletePolicy: snapshot.DeletePolicy, Toolname: Open115Name,
 		Status: snapshot.Status, GID: record.InfoHash, open115: &record, cloudName: snapshot.CloudName, cloudAddTime: snapshot.CloudAddTime,
+		open115BatchID: record.BatchID, open115BatchIndex: record.BatchIndex, open115BatchSize: record.BatchSize,
 		deleteSourceFile: snapshot.DeleteSourceFile, sourceFileDeleteState: snapshot.SourceFileDeleteState,
 	}
 	download.Base.SetID(record.TaskID)

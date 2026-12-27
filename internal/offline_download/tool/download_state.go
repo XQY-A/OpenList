@@ -120,6 +120,13 @@ func (t *DownloadTask) SetCancelFunc(cancel context.CancelFunc) {
 }
 
 func (t *DownloadTask) Cancel() {
+	t.mu.RLock()
+	batch := t.open115Batch
+	t.mu.RUnlock()
+	if batch != nil {
+		batch.dispatchMu.Lock()
+		defer batch.dispatchMu.Unlock()
+	}
 	t.mu.Lock()
 	if t.retired || isDownloadTerminal(t.Base.GetState()) {
 		t.mu.Unlock()
@@ -140,6 +147,13 @@ func (t *DownloadTask) Cancel() {
 // deletion takes ownership of the 115 cloud cleanup, preventing run115 from
 // dispatching a competing record-only delete upon context cancellation.
 func (t *DownloadTask) cancelForCloudDelete() {
+	t.mu.RLock()
+	batch := t.open115Batch
+	t.mu.RUnlock()
+	if batch != nil {
+		batch.dispatchMu.Lock()
+		defer batch.dispatchMu.Unlock()
+	}
 	t.mu.Lock()
 	t.canceledForCloudDelete = true
 	if t.retired || isDownloadTerminal(t.Base.GetState()) {

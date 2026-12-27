@@ -8,10 +8,14 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/offline_download/tool"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/internal/task"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
+	"net/url"
+	stdpath "path"
 )
 
 func saveAndInitOfflineDownloadTool(c *gin.Context, name string, items []model.SettingItem) (string, bool) {
@@ -398,6 +402,9 @@ type addOfflineDownloadResult struct {
 func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadReq) {
 	tasks := make([]task.TaskExtensionInfo, 0, len(req.Urls))
 	results := make([]addOfflineDownloadResult, 0, len(req.Urls))
+	created := make([]*tool.DownloadTask, 0, len(req.Urls))
+	indexes := make([]int, 0, len(req.Urls))
+	taskIndexes := make(map[*tool.DownloadTask]int, len(req.Urls))
 	hasURL := false
 	var firstErr error
 	for index, url := range req.Urls {
@@ -409,7 +416,7 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 			continue
 		}
 		hasURL = true
-		t, err := tool.AddURL(c, &tool.AddURLArgs{
+		t, err := tool.NewDownloadTask(c, &tool.AddURLArgs{
 			URL:          trimmedURL,
 			DstDirPath:   path,
 			Tool:         req.Tool,
@@ -424,10 +431,122 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 				firstErr = err
 			}
 		} else {
+			created = append(created, t)
+			indexes = append(indexes, index)
+			taskIndexes[t] = index
 			result.TaskID = t.GetID()
-			tasks = append(tasks, t)
 		}
 		results = append(results, result)
+	}
+
+	urlCounts := make(map[string]int, len(created))
+	for _, download := range created {
+		urlCounts[download.Url]++
+	}
+	batchable := len(created) > 1 && (setting.GetStr(conf.Pan115OpenTempDir) != "" || created[0].TempDir == created[0].DstDirPath)
+	batchTasks := make([]*tool.DownloadTask, 0, len(created))
+	batchIndexes := make([]int, 0, len(created))
+	for _, download := range created {
+		parsedURL, parseErr := url.Parse(download.Url)
+		if !batchable || !download.Is115Open() || parseErr != nil || !strings.EqualFold(parsedURL.Scheme, "magnet") || urlCounts[download.Url] != 1 ||
+			stdpath.Dir(download.TempDir) != stdpath.Dir(created[0].TempDir) || download.Creator == nil || created[0].Creator == nil ||
+			download.Creator.ID != created[0].Creator.ID || download.DstDirPath != created[0].DstDirPath || download.DeletePolicy != created[0].DeletePolicy {
+			continue
+		}
+		batchTasks = append(batchTasks, download)
+		batchIndexes = append(batchIndexes, taskIndexes[download])
+	}
+	if len(batchTasks) < 2 {
+		batchTasks = nil
+	}
+	batchID := ""
+	if len(batchTasks) > 1 {
+		batchID = uuid.NewString()
+		sharedTempDir := batchTasks[0].TempDir
+		if !commonTempDirMatch(batchTasks) {
+			sharedTempDir = stdpath.Join(stdpath.Dir(batchTasks[0].TempDir), batchID)
+		}
+		for _, download := range batchTasks {
+			download.TempDir = sharedTempDir
+		}
+		if err := tool.ConfigureOpen115Batch(batchTasks, batchIndexes, batchID, len(batchTasks)); err != nil {
+			batchTasks = nil
+			batchID = ""
+		}
+	}
+	persisted := make([]*tool.DownloadTask, 0, len(created))
+	for _, download := range created {
+		if err := tool.PersistDownloadTask(download); err != nil {
+			result := &results[taskIndexes[download]]
+			result.Error = common.ErrorMessage(err)
+			result.TaskID = ""
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		persisted = append(persisted, download)
+	}
+	persistedBatch := make([]*tool.DownloadTask, 0, len(batchTasks))
+	for _, download := range batchTasks {
+		if containsDownload(persisted, download) {
+			persistedBatch = append(persistedBatch, download)
+		}
+	}
+	if len(persistedBatch) != len(batchTasks) {
+		size := len(persistedBatch)
+		if size < 2 {
+			size = 0
+		}
+		if err := tool.ResizeOpen115Batch(persistedBatch, batchID, size); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			for _, download := range persistedBatch {
+				result := &results[taskIndexes[download]]
+				result.Error = common.ErrorMessage(err)
+				result.TaskID = ""
+			}
+			persistedBatch = nil
+		} else if size == 0 {
+			persistedBatch = nil
+		}
+	}
+	batchEnqueued := false
+	if len(persistedBatch) > 1 {
+		if err := tool.EnqueueOpen115Batch(persistedBatch); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			batchEnqueued = true
+			for _, download := range persistedBatch {
+				tasks = append(tasks, download)
+			}
+		}
+	}
+	if len(persistedBatch) != 0 && !batchEnqueued && batchID != "" {
+		if err := tool.ResizeOpen115Batch(persistedBatch, batchID, 0); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			persistedBatch = nil
+		}
+	}
+	for _, download := range persisted {
+		if batchEnqueued && containsDownload(persistedBatch, download) {
+			continue
+		}
+		if download.IsOpen115BatchTask() && batchID != "" {
+			continue
+		}
+		if err := tool.EnqueueDownloadTask(download); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			tasks = append(tasks, download)
+		}
 	}
 	data := gin.H{"tasks": getTaskInfos(tasks), "results": results}
 	if len(tasks) != 0 {
@@ -439,4 +558,22 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 		return
 	}
 	common.ErrorWithDataResp(c, firstErr, 500, data)
+}
+
+func commonTempDirMatch(tasks []*tool.DownloadTask) bool {
+	for _, download := range tasks[1:] {
+		if download.TempDir != tasks[0].TempDir {
+			return false
+		}
+	}
+	return true
+}
+
+func containsDownload(downloads []*tool.DownloadTask, target *tool.DownloadTask) bool {
+	for _, download := range downloads {
+		if download == target {
+			return true
+		}
+	}
+	return false
 }

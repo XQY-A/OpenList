@@ -18,8 +18,17 @@ type Open115Reference struct {
 }
 
 type Open115Submission struct {
-	Reference Open115Reference
-	Submit    func(context.Context, string) (string, error)
+	Reference   Open115Reference
+	Submit      func(context.Context, string) (string, error)
+	SubmitBatch func(context.Context, []string) ([]Open115Receipt, error)
+}
+
+type Open115Receipt struct {
+	State    *bool
+	Code     int64
+	Message  string
+	InfoHash string
+	URL      string
 }
 
 type Open115TaskStatus struct {

@@ -98,6 +98,23 @@ func (o *Open115) Prepare(ctx context.Context, tempDir string) (*tool.Open115Sub
 			}
 			return hash, err
 		},
+		SubmitBatch: func(ctx context.Context, urls []string) ([]tool.Open115Receipt, error) {
+			receipts, err := driver115Open.AddOfflineTasksForAccount(ctx, reference.AccountID, urls, parentDir)
+			var rejected *_115_open.OfflineTaskRejectedError
+			if errors.As(err, &rejected) {
+				return nil, &tool.SubmissionRejectedError{Err: err}
+			}
+			if err != nil {
+				return nil, err
+			}
+			result := make([]tool.Open115Receipt, len(receipts))
+			for i, receipt := range receipts {
+				result[i] = tool.Open115Receipt{
+					State: receipt.State, Code: receipt.Code, Message: receipt.Message, InfoHash: receipt.InfoHash, URL: receipt.URL,
+				}
+			}
+			return result, nil
+		},
 	}, nil
 }
 
