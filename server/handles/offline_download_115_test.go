@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -252,6 +253,7 @@ type addOfflineBatch115Tool struct {
 	lookups      atomic.Int32
 	submitted    chan struct{}
 	submitOnce   sync.Once
+	hashForURL   func(string) string
 }
 
 type addOfflineBatchDrainTool struct {
@@ -290,8 +292,12 @@ func (f *addOfflineBatch115Tool) Prepare(ctx context.Context, path string) (*too
 			receipts := make([]tool.Open115Receipt, 0, len(urls))
 			for index := len(urls) - 1; index >= 0; index-- {
 				accepted := true
+				hash := "batch-hash-" + urls[index][len(urls[index])-2:]
+				if f.hashForURL != nil {
+					hash = f.hashForURL(urls[index])
+				}
 				receipts = append(receipts, tool.Open115Receipt{
-					State: &accepted, InfoHash: "batch-hash-" + urls[index][len(urls[index])-2:], URL: urls[index],
+					State: &accepted, InfoHash: hash, URL: urls[index],
 				})
 			}
 			return receipts, nil
@@ -609,6 +615,331 @@ func Test115AddDownloadBatchesEligibleMagnetsAroundExceptions(t *testing.T) {
 	for _, size := range batchIDs {
 		if size != 2 {
 			t.Fatalf("batch contains %d tasks, want only the two unique magnets", size)
+		}
+	}
+}
+
+func drain115BatchManager(t *testing.T, manager *tache.Manager[*tool.DownloadTask]) {
+	t.Helper()
+	manager.CancelAll()
+	drainTool := &addOfflineBatchDrainTool{
+		settingsTool: settingsTool{name: "offline-batch-drain-" + uuid.NewString()}, drained: make(chan struct{}),
+	}
+	previousDrain, hadDrain := tool.Tools[drainTool.Name()]
+	tool.Tools[drainTool.Name()] = drainTool
+	queuedDrain := &tool.DownloadTask{Toolname: drainTool.Name()}
+	manager.Add(queuedDrain)
+	select {
+	case <-drainTool.drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled offline batch workers did not drain")
+	}
+	manager.Pause()
+	manager.Remove(queuedDrain.GetID())
+	if hadDrain {
+		tool.Tools[drainTool.Name()] = previousDrain
+	} else {
+		delete(tool.Tools, drainTool.Name())
+	}
+}
+
+func TestIsBatchable115OfflineURL(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "magnet lowercase", raw: "magnet:?xt=urn:btih:0123456789abcdef", want: true},
+		{name: "magnet uppercase", raw: "MAGNET:?xt=urn:btih:0123456789abcdef", want: true},
+		{name: "ed2k with pipes", raw: "ed2k://|file|movie.mkv|1024|0123456789ABCDEF0123456789ABCDEF|/", want: true},
+		{name: "ed2k uppercase", raw: "ED2K://|file|movie.mkv|1024|0123456789ABCDEF0123456789ABCDEF|/", want: true},
+		{name: "ed2k bare prefix", raw: "ed2k://", want: false},
+		{name: "ed2k with newline", raw: "ed2k://|file|a\nb|1024|0123456789ABCDEF0123456789ABCDEF|/", want: false},
+		{name: "ed2k with carriage return", raw: "ed2k://|file|a\rb|1024|0123456789ABCDEF0123456789ABCDEF|/", want: false},
+		{name: "http url", raw: "https://example.invalid/archive.torrent", want: false},
+		{name: "empty", raw: "", want: false},
+		{name: "invalid url", raw: "://broken", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isBatchable115OfflineURL(tt.raw); got != tt.want {
+				t.Fatalf("isBatchable115OfflineURL(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func Test115AddDownloadEd2kBatchUsesOneMapped115Submission(t *testing.T) {
+	urls := make([]string, 20)
+	wantHashes := make(map[string]string, len(urls))
+	for index := range urls {
+		urls[index] = fmt.Sprintf("ed2k://|file|episode-%02d.mkv|%d|%032X|/", index+1, 1024*(index+1), index+1)
+		wantHashes[urls[index]] = fmt.Sprintf("ed2k-batch-hash-%02d", index)
+	}
+	cloud := &addOfflineBatch115Tool{
+		settingsTool: settingsTool{name: tool.Open115Name},
+		submitted:    make(chan struct{}),
+		hashForURL:   func(raw string) string { return wantHashes[raw] },
+	}
+	mount, manager := setup115AddDownload(t, cloud)
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}}); err != nil {
+			t.Errorf("restore 115 Open temporary directory: %v", err)
+		}
+	})
+	owner := &model.User{ID: 101, Username: "ed2k batch owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	result := requestAddDownload(t, owner, AddOfflineDownloadReq{
+		Urls: urls, Path: mount, Tool: tool.Open115Name, DeletePolicy: string(tool.DeleteNever),
+	})
+	if result.Code != 200 {
+		t.Fatalf("ed2k batch add response = %#v", result)
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(result.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	var taskInfos []map[string]json.RawMessage
+	if err := json.Unmarshal(data["tasks"], &taskInfos); err != nil {
+		t.Fatal(err)
+	}
+	var rawResults []map[string]json.RawMessage
+	if err := json.Unmarshal(data["results"], &rawResults); err != nil {
+		t.Fatal(err)
+	}
+	if len(taskInfos) != len(urls) || len(rawResults) != len(urls) {
+		t.Fatalf("ed2k batch response has %d tasks and %d item results", len(taskInfos), len(rawResults))
+	}
+	manager.SetWorkersNumActive(4)
+	manager.Start()
+	defer drain115BatchManager(t, manager)
+	select {
+	case <-cloud.submitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("115 Open ed2k batch was not submitted")
+	}
+	if cloud.batchCalls.Load() != 1 {
+		t.Fatalf("115 ed2k batch submissions = %d, want one", cloud.batchCalls.Load())
+	}
+	cloud.mu.Lock()
+	gotURLs := append([]string(nil), cloud.urls...)
+	cloud.mu.Unlock()
+	if len(gotURLs) != len(urls) {
+		t.Fatalf("submitted %d ed2k URLs, want %d", len(gotURLs), len(urls))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		allAccepted := true
+		for _, raw := range rawResults {
+			var taskID string
+			if err := json.Unmarshal(raw["task_id"], &taskID); err != nil {
+				t.Fatal(err)
+			}
+			record, err := db.GetOfflineDownload115Task(taskID)
+			if err != nil || record.SubmissionState != tool.SubmissionAccepted {
+				allAccepted = false
+				break
+			}
+		}
+		if allAccepted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("all 20 ed2k cloud receipts were not persisted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ids := make(map[string]bool, len(urls))
+	batchID := ""
+	for index, raw := range rawResults {
+		var itemIndex int
+		var taskID string
+		if err := json.Unmarshal(raw["index"], &itemIndex); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw["task_id"], &taskID); err != nil {
+			t.Fatal(err)
+		}
+		if itemIndex != index || taskID == "" || ids[taskID] {
+			t.Fatalf("input result %d has index=%d task_id=%q", index, itemIndex, taskID)
+		}
+		ids[taskID] = true
+		record, err := db.GetOfflineDownload115Task(taskID)
+		if err != nil || record.BatchID == "" || record.BatchSize != len(urls) || record.BatchIndex != index || record.SubmissionState != tool.SubmissionAccepted || record.InfoHash != wantHashes[urls[index]] {
+			t.Fatalf("input %d durable task = %+v, error = %v", index, record, err)
+		}
+		if batchID == "" {
+			batchID = record.BatchID
+		} else if record.BatchID != batchID {
+			t.Fatalf("input %d batch ID = %q, want %q", index, record.BatchID, batchID)
+		}
+	}
+}
+
+func Test115AddDownloadMixedMagnetAndEd2kBatch(t *testing.T) {
+	urls := []string{
+		"magnet:?xt=urn:btih:mixed-01",
+		"ed2k://|file|mixed-02.mkv|2048|0123456789ABCDEF0123456789ABCDEF|/",
+		"MAGNET:?xt=urn:btih:mixed-03",
+		"ED2K://|file|mixed-04.mkv|4096|FEDCBA9876543210FEDCBA9876543210|/",
+	}
+	wantHashes := make(map[string]string, len(urls))
+	for index, raw := range urls {
+		wantHashes[raw] = fmt.Sprintf("mixed-hash-%02d", index)
+	}
+	cloud := &addOfflineBatch115Tool{
+		settingsTool: settingsTool{name: tool.Open115Name},
+		submitted:    make(chan struct{}),
+		hashForURL:   func(raw string) string { return wantHashes[raw] },
+	}
+	mount, manager := setup115AddDownload(t, cloud)
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}}); err != nil {
+			t.Errorf("restore 115 Open temporary directory: %v", err)
+		}
+	})
+	owner := &model.User{ID: 101, Username: "mixed batch owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	result := requestAddDownload(t, owner, AddOfflineDownloadReq{
+		Urls: urls, Path: mount, Tool: tool.Open115Name, DeletePolicy: string(tool.DeleteNever),
+	})
+	if result.Code != 200 {
+		t.Fatalf("mixed batch add response = %#v", result)
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(result.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	var rawResults []map[string]json.RawMessage
+	if err := json.Unmarshal(data["results"], &rawResults); err != nil || len(rawResults) != len(urls) {
+		t.Fatalf("mixed batch item results = %s, error = %v", data["results"], err)
+	}
+	manager.SetWorkersNumActive(4)
+	manager.Start()
+	defer drain115BatchManager(t, manager)
+	select {
+	case <-cloud.submitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("115 Open mixed batch was not submitted")
+	}
+	if cloud.batchCalls.Load() != 1 {
+		t.Fatalf("115 mixed batch submissions = %d, want one", cloud.batchCalls.Load())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		allAccepted := true
+		for _, raw := range rawResults {
+			var taskID string
+			if err := json.Unmarshal(raw["task_id"], &taskID); err != nil {
+				t.Fatal(err)
+			}
+			record, err := db.GetOfflineDownload115Task(taskID)
+			if err != nil || record.SubmissionState != tool.SubmissionAccepted {
+				allAccepted = false
+				break
+			}
+		}
+		if allAccepted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("all mixed cloud receipts were not persisted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	batchID := ""
+	for index, raw := range rawResults {
+		var taskID string
+		if err := json.Unmarshal(raw["task_id"], &taskID); err != nil {
+			t.Fatal(err)
+		}
+		record, err := db.GetOfflineDownload115Task(taskID)
+		if err != nil || record.BatchID == "" || record.BatchSize != len(urls) || record.BatchIndex != index || record.InfoHash != wantHashes[urls[index]] {
+			t.Fatalf("mixed input %d durable task = %+v, error = %v", index, record, err)
+		}
+		if batchID == "" {
+			batchID = record.BatchID
+		} else if record.BatchID != batchID {
+			t.Fatalf("mixed input %d batch ID = %q, want %q", index, record.BatchID, batchID)
+		}
+	}
+}
+
+func Test115AddDownloadBatchesEligibleEd2kAroundDuplicatesAndInvalidURLs(t *testing.T) {
+	cloud := &addOfflineBatch115Tool{
+		settingsTool: settingsTool{name: tool.Open115Name}, submitted: make(chan struct{}),
+	}
+	mount, manager := setup115AddDownload(t, cloud)
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}}); err != nil {
+			t.Errorf("restore 115 Open temporary directory: %v", err)
+		}
+	})
+	owner := &model.User{ID: 101, Username: "ed2k mixed owner", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	urls := []string{
+		"ed2k://|file|unique-one.mkv|1024|0123456789ABCDEF0123456789ABCDEF|/",
+		"ed2k://|file|dup.mkv|2048|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/",
+		"ed2k://",
+		"ed2k://|file|bad\nline.mkv|1024|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB|/",
+		"https://example.invalid/archive.torrent",
+		"ed2k://|file|unique-two.mkv|3072|FEDCBA9876543210FEDCBA9876543210|/",
+		"ed2k://|file|dup.mkv|2048|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/",
+	}
+	response := requestAddDownload(t, owner, AddOfflineDownloadReq{Urls: urls, Path: mount, Tool: tool.Open115Name})
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(response.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	var results []map[string]json.RawMessage
+	if err := json.Unmarshal(data["results"], &results); err != nil || len(results) != len(urls) || len(manager.GetAll()) != len(urls) {
+		t.Fatalf("ed2k exception results = %s, error = %v, tasks = %d", data["results"], err, len(manager.GetAll()))
+	}
+	batchIDs := make(map[string]int)
+	for index, item := range results {
+		var taskID string
+		if err := json.Unmarshal(item["task_id"], &taskID); err != nil {
+			t.Fatal(err)
+		}
+		record, err := db.GetOfflineDownload115Task(taskID)
+		if err != nil {
+			t.Fatalf("task %d durable lookup failed: %v", index, err)
+		}
+		wantBatched := index == 0 || index == 5
+		if (record.BatchID != "") != wantBatched {
+			t.Fatalf("input %d (%q) BatchID = %q, want batched=%v", index, urls[index], record.BatchID, wantBatched)
+		}
+		if record.BatchID != "" {
+			batchIDs[record.BatchID]++
+		}
+	}
+	if len(batchIDs) != 1 {
+		t.Fatalf("eligible ed2k URLs were not isolated into one batch: %v", batchIDs)
+	}
+	for _, size := range batchIDs {
+		if size != 2 {
+			t.Fatalf("batch contains %d tasks, want only the two unique valid ed2k URLs", size)
 		}
 	}
 }

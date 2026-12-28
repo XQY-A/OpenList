@@ -447,8 +447,7 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 	batchTasks := make([]*tool.DownloadTask, 0, len(created))
 	batchIndexes := make([]int, 0, len(created))
 	for _, download := range created {
-		parsedURL, parseErr := url.Parse(download.Url)
-		if !batchable || !download.Is115Open() || parseErr != nil || !strings.EqualFold(parsedURL.Scheme, "magnet") || urlCounts[download.Url] != 1 ||
+		if !batchable || !download.Is115Open() || !isBatchable115OfflineURL(download.Url) || urlCounts[download.Url] != 1 ||
 			stdpath.Dir(download.TempDir) != stdpath.Dir(created[0].TempDir) || download.Creator == nil || created[0].Creator == nil ||
 			download.Creator.ID != created[0].Creator.ID || download.DstDirPath != created[0].DstDirPath || download.DeletePolicy != created[0].DeletePolicy {
 			continue
@@ -558,6 +557,21 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 		return
 	}
 	common.ErrorWithDataResp(c, firstErr, 500, data)
+}
+
+func isBatchable115OfflineURL(raw string) bool {
+	if strings.ContainsAny(raw, "\r\n") {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if len(trimmed) > len("ed2k://") && strings.EqualFold(trimmed[:len("ed2k://")], "ed2k://") {
+		return true
+	}
+	parsedURL, err := url.Parse(trimmed)
+	return err == nil && strings.EqualFold(parsedURL.Scheme, "magnet")
 }
 
 func commonTempDirMatch(tasks []*tool.DownloadTask) bool {

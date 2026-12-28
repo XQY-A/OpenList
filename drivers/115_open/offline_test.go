@@ -156,6 +156,56 @@ func TestAddOfflineTasksForAccountReceipts(t *testing.T) {
 	}
 }
 
+func TestAddOfflineTasksForAccountEd2kBatchReceipts(t *testing.T) {
+	uris := make([]string, 20)
+	for index := range uris {
+		uris[index] = fmt.Sprintf("ed2k://|file|episode-%02d.mkv|%d|%032X|/", index+1, 1024*(index+1), index+1)
+	}
+	var calls atomic.Int32
+	d := newOfflineTestDriver(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPost || r.URL.String() != sdk.ApiAddOffline {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.Form.Get("urls"); got != strings.Join(uris, "\n") {
+			t.Errorf("submitted ed2k URLs do not preserve batch inputs: %q", got)
+		}
+		if got := r.Form.Get("wp_path_id"); got != "987" {
+			t.Errorf("destination ID = %q, want 987", got)
+		}
+		response := make([]map[string]any, 0, len(uris))
+		for index := len(uris) - 1; index >= 0; index-- {
+			state := index != 7
+			item := map[string]any{"state": state, "url": uris[index]}
+			if state {
+				item["info_hash"] = fmt.Sprintf("ed2k-cloud-hash-%02d", index)
+			} else {
+				item["code"] = 10008
+				item["message"] = "rejected"
+			}
+			response = append(response, item)
+		}
+		body, err := json.Marshal(map[string]any{"state": true, "data": response})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write(body)
+	})
+	receipts, err := d.AddOfflineTasksForAccount(context.Background(), "12345", uris, &model.Object{ID: "987", IsFolder: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 || len(receipts) != len(uris) {
+		t.Fatalf("request count = %d, receipts = %d; want one request and 20 receipts", calls.Load(), len(receipts))
+	}
+	if receipts[0].URL != uris[19] || receipts[0].InfoHash != "ed2k-cloud-hash-19" || receipts[12].State == nil || *receipts[12].State || receipts[12].URL != uris[7] || receipts[12].Code != 10008 {
+		t.Fatalf("ed2k out-of-order partial receipt was not retained: first=%+v rejected=%+v", receipts[0], receipts[12])
+	}
+}
+
 func TestAddOfflineTasksForAccountTransportErrorIsUnknown(t *testing.T) {
 	var calls atomic.Int32
 	d := newOfflineTestDriver(nil)

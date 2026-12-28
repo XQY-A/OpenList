@@ -117,6 +117,53 @@ func TestOpen115BatchMapsOutOfOrderPartialReceiptsOnce(t *testing.T) {
 	}
 }
 
+func TestOpen115BatchMapsMixedEd2kAndMagnetReceiptsOnce(t *testing.T) {
+	urls := []string{
+		"ed2k://|file|episode-01.mkv|1024|0123456789ABCDEF0123456789ABCDEF|/",
+		"magnet:?xt=urn:btih:mixed-second",
+		"ed2k://|file|episode-03.mkv|2048|FEDCBA9876543210FEDCBA9876543210|/",
+	}
+	tasks := make([]*DownloadTask, len(urls))
+	stores := make([]*download115TestStore, len(urls))
+	for index, url := range urls {
+		tasks[index], stores[index] = new115BatchTask(fmt.Sprintf("mixed-task-%d", index), index, url, SubmissionPending, len(urls))
+	}
+	accepted := true
+	rejected := false
+	cloud := &batchSubmissionStub{
+		download115TestTool: &download115TestTool{reference: Open115Reference{StorageID: 12, AccountID: "account-12"}},
+		receipts: []Open115Receipt{
+			{State: &accepted, InfoHash: "cloud-ed2k-third", URL: urls[2]},
+			{State: &rejected, Code: 10008, Message: "unsupported", URL: urls[0]},
+			{State: &accepted, InfoHash: "cloud-magnet-second", URL: urls[1]},
+		},
+	}
+	for _, download := range tasks {
+		download.tool = cloud
+	}
+	batch := &open115Batch{tasks: tasks}
+	for _, download := range tasks {
+		download.open115Batch = batch
+	}
+	for _, download := range tasks {
+		if err := batch.submit(download); (download.open115BatchIndex == 0) != (err != nil) {
+			t.Fatalf("task %s receipt error = %v", download.GetID(), err)
+		}
+	}
+	if cloud.calls != 1 || !slices.Equal(cloud.submitted, urls) {
+		t.Fatalf("115 batch requests = %d, submitted = %v", cloud.calls, cloud.submitted)
+	}
+	if record := stores[0].snapshot(); record.SubmissionState != SubmissionFailed || record.InfoHash != "" {
+		t.Fatalf("rejected ed2k task receipt = %+v", record)
+	}
+	if record := stores[1].snapshot(); record.SubmissionState != SubmissionAccepted || record.InfoHash != "cloud-magnet-second" {
+		t.Fatalf("magnet task receipt = %+v", record)
+	}
+	if record := stores[2].snapshot(); record.SubmissionState != SubmissionAccepted || record.InfoHash != "cloud-ed2k-third" {
+		t.Fatalf("ed2k task receipt = %+v", record)
+	}
+}
+
 func TestOpen115BatchUnknownExceptionCannotBeResubmitted(t *testing.T) {
 	tasks := make([]*DownloadTask, 2)
 	stores := make([]*download115TestStore, len(tasks))
