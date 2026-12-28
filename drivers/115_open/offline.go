@@ -52,6 +52,53 @@ func (f *FlexibleFloat64) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// FlexibleInt64 unmarshals integer JSON values whether 115 Open returns
+// numbers, quoted numeric strings, empty strings, non-numeric strings, or null.
+type FlexibleInt64 int64
+
+func (v *FlexibleInt64) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*v = 0
+		return nil
+	}
+	if s[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			*v = 0
+			return nil
+		}
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			*v = FlexibleInt64(n)
+			return nil
+		}
+		if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			*v = FlexibleInt64(int64(f))
+			return nil
+		}
+		*v = 0
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil {
+		*v = FlexibleInt64(n)
+		return nil
+	}
+	var f float64
+	if err := json.Unmarshal(data, &f); err != nil {
+		return err
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("invalid integer value %s", s)
+	}
+	*v = FlexibleInt64(int64(f))
+	return nil
+}
+
 // OfflineTaskListResp mirrors sdk.OfflineTaskListResp while tolerating
 // fractional or string-encoded percentDone values returned by 115 Open.
 type OfflineTaskListResp struct {
@@ -120,12 +167,14 @@ type OfflineTaskRejectedError struct {
 	Err error
 }
 
+const open115OfflineBatchChunkSize = 100
+
 type OfflineAddReceipt struct {
-	State    *bool  `json:"state"`
-	Code     int64  `json:"code"`
-	Message  string `json:"message"`
-	InfoHash string `json:"info_hash"`
-	URL      string `json:"url"`
+	State    *bool         `json:"state"`
+	Code     FlexibleInt64 `json:"code"`
+	Message  string        `json:"message"`
+	InfoHash string        `json:"info_hash"`
+	URL      string        `json:"url"`
 }
 
 func (e *OfflineTaskRejectedError) Error() string { return e.Err.Error() }
@@ -265,22 +314,57 @@ func (d *Open115) addOfflineTaskURIs(ctx context.Context, uris []string, dstDir 
 	if err := ctx.Err(); err != nil {
 		return nil, &OfflineTaskRejectedError{Err: err}
 	}
-	if err := d.WaitLimit(ctx); err != nil {
-		return nil, &OfflineTaskRejectedError{Err: err}
-	}
-	var receipts []OfflineAddReceipt
-	_, err := d.client.AuthRequest(ctx, sdk.ApiAddOffline, http.MethodPost, &receipts, sdk.ReqWithForm(sdk.Form{
-		"urls":       strings.Join(uris, "\n"),
-		"wp_path_id": dstDir.GetID(),
-	}))
-	if err != nil {
-		var refusal *sdk.Error
-		if errors.As(err, &refusal) && refusal.Code != 0 {
-			return nil, &OfflineTaskRejectedError{Err: err}
+	allReceipts := make([]OfflineAddReceipt, 0, len(uris))
+	rejectedState := false
+	appendRejected := func(remURIs []string, code int64, message string) {
+		for _, uri := range remURIs {
+			state := rejectedState
+			allReceipts = append(allReceipts, OfflineAddReceipt{
+				State:   &state,
+				Code:    FlexibleInt64(code),
+				Message: message,
+				URL:     uri,
+			})
 		}
-		return nil, err
 	}
-	return receipts, nil
+	for start := 0; start < len(uris); start += open115OfflineBatchChunkSize {
+		end := min(start+open115OfflineBatchChunkSize, len(uris))
+		chunk := uris[start:end]
+		if err := d.WaitLimit(ctx); err != nil {
+			if start == 0 {
+				return nil, &OfflineTaskRejectedError{Err: err}
+			}
+			appendRejected(uris[start:], 0, err.Error())
+			return allReceipts, nil
+		}
+		var receipts []OfflineAddReceipt
+		_, err := d.client.AuthRequest(ctx, sdk.ApiAddOffline, http.MethodPost, &receipts, sdk.ReqWithForm(sdk.Form{
+			"urls":       strings.Join(chunk, "\n"),
+			"wp_path_id": dstDir.GetID(),
+		}))
+		if err != nil {
+			var refusal *sdk.Error
+			if errors.As(err, &refusal) && refusal.Code != 0 {
+				if start == 0 {
+					return nil, &OfflineTaskRejectedError{Err: err}
+				}
+				appendRejected(uris[start:], int64(refusal.Code), refusal.Message)
+				return allReceipts, nil
+			}
+			if start == 0 {
+				return nil, err
+			}
+			// Preserve already-accepted receipts from earlier chunks; leave the
+			// failed chunk without receipts (unknown) and mark unsent tail chunks
+			// as definitely rejected so they are not misclassified as unknown.
+			if end < len(uris) {
+				appendRejected(uris[end:], 0, err.Error())
+			}
+			return allReceipts, nil
+		}
+		allReceipts = append(allReceipts, receipts...)
+	}
+	return allReceipts, nil
 }
 
 func (d *Open115) DeleteOfflineTask(ctx context.Context, infoHash string, deleteFiles bool) error {

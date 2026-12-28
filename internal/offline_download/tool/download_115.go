@@ -323,8 +323,12 @@ func (t *DownloadTask) RetryWith(enqueue func(*DownloadTask)) error {
 	}
 	t.mu.Lock()
 	t.retired = true
+	batch := t.open115Batch
 	t.mu.Unlock()
 	t.persistMu.Unlock()
+	if batch != nil {
+		batch.replaceTask(t, next)
+	}
 	enqueue(next)
 	return nil
 }

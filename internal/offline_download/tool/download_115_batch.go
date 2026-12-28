@@ -2,8 +2,11 @@ package tool
 
 import (
 	"context"
+	"encoding/base32"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -112,59 +115,67 @@ func restore115Batches(tasks []*DownloadTask) error {
 	for batchID, members := range batches {
 		batchSize := members[0].open115BatchSize
 		indexes := make(map[int]struct{}, len(members))
-		valid := batchSize == len(members) && batchSize > 1
+		metadataValid := batchSize > 1 && len(members) <= batchSize
+		complete := len(members) == batchSize
+		allFinal := true
 		ownerID := uint(0)
 		storageID, accountID := uint(0), ""
 		transferState := ""
 		completed := make(map[string]bool, len(members))
 		for _, member := range members {
 			if member.open115 == nil || member.open115BatchID != batchID {
-				valid = false
+				metadataValid = false
+				allFinal = false
 				continue
 			}
 			if member.open115BatchSize != batchSize || member.open115BatchIndex < 0 {
-				valid = false
+				metadataValid = false
 			}
 			if _, exists := indexes[member.open115BatchIndex]; exists {
-				valid = false
+				metadataValid = false
 			}
 			indexes[member.open115BatchIndex] = struct{}{}
 			if member.TempDir != members[0].TempDir {
-				valid = false
+				metadataValid = false
 			}
 			if member.Creator == nil {
-				valid = false
+				metadataValid = false
 			} else if ownerID == 0 {
 				ownerID = member.Creator.ID
 			} else if member.Creator.ID != ownerID {
-				valid = false
+				metadataValid = false
 			}
 			if member.DstDirPath != members[0].DstDirPath || member.DeletePolicy != members[0].DeletePolicy {
-				valid = false
+				metadataValid = false
 			}
 			if transferState == "" {
 				transferState = member.open115.BatchTransferState
 			} else if member.open115.BatchTransferState != transferState {
-				valid = false
+				metadataValid = false
 			}
 			if member.open115.BatchCloudComplete {
 				completed[member.GetID()] = true
 			}
-			if member.Open115SubmissionState() == SubmissionAccepted {
+			subState := member.Open115SubmissionState()
+			if subState != SubmissionAccepted && subState != SubmissionFailed {
+				allFinal = false
+			}
+			if subState == SubmissionAccepted {
 				reference := member.Open115Reference()
 				if reference.StorageID == 0 || reference.AccountID == "" {
-					valid = false
+					metadataValid = false
 				} else if storageID == 0 {
 					storageID, accountID = reference.StorageID, reference.AccountID
 				} else if reference.StorageID != storageID || reference.AccountID != accountID {
-					valid = false
+					metadataValid = false
 				}
 			}
 		}
 		batch := &open115Batch{
 			tasks: append([]*DownloadTask(nil), members...), transferState: transferState, completed: completed,
 		}
-		if !valid {
+		transferValid := metadataValid && (complete || allFinal)
+		if !transferValid {
 			if err := mark115BatchInterrupted(batchID, members); err != nil {
 				return err
 			}
@@ -172,11 +183,11 @@ func restore115Batches(tasks []*DownloadTask) error {
 		if transferState == "completed" {
 			for _, member := range members {
 				if batchTransferMemberActive(member) && !completed[member.GetID()] {
-					valid = false
+					transferValid = false
 				}
 			}
 		}
-		if !valid && (transferState == "completed" || transferState == "transferring") {
+		if !transferValid && (transferState == "completed" || transferState == "transferring") {
 			if err := batch.setTransferState("unknown"); err != nil {
 				return fmt.Errorf("failed to preserve interrupted 115 Open transfer %s: %w", batchID, err)
 			}
@@ -195,7 +206,7 @@ func restore115Batches(tasks []*DownloadTask) error {
 			if err := mark115BatchInterrupted(batchID, members); err != nil {
 				return err
 			}
-		} else if valid && transferState != "unknown" {
+		} else if transferValid && transferState != "unknown" {
 			batch.transferSafe = true
 		}
 		for _, member := range members {
@@ -494,11 +505,29 @@ func (batch *open115Batch) transferCompleted(download *DownloadTask) error {
 	return nil
 }
 
+func (batch *open115Batch) replaceTask(oldTask, newTask *DownloadTask) {
+	if batch == nil || oldTask == nil || newTask == nil {
+		return
+	}
+	batch.mu.Lock()
+	defer batch.mu.Unlock()
+	for index, member := range batch.tasks {
+		if member == oldTask || (member != nil && member.GetID() == oldTask.GetID()) {
+			batch.tasks[index] = newTask
+			return
+		}
+	}
+}
+
 func batchTransferMemberActive(download *DownloadTask) bool {
 	download.mu.RLock()
 	defer download.mu.RUnlock()
-	return download.open115 != nil && download.open115.DeletedAt == nil && download.open115.CloudDeleteState == CloudDeleteNone &&
-		download.open115.SubmissionState == SubmissionAccepted && download.Base.GetState() != tache.StateCanceled && download.Base.GetState() != tache.StateCanceling
+	if download.retired || download.open115 == nil || download.open115.DeletedAt != nil ||
+		download.open115.CloudDeleteState != CloudDeleteNone || download.open115.SubmissionState != SubmissionAccepted {
+		return false
+	}
+	state := download.Base.GetState()
+	return state != tache.StateCanceled && state != tache.StateCanceling && state != tache.StateFailed
 }
 
 func (batch *open115Batch) setTransferState(state string) error {
@@ -532,6 +561,105 @@ type mapped115Receipt struct {
 	err      error
 }
 
+// ExtractMagnetBTIH extracts a normalized lowercase BTIH from a magnet URI
+// without failing on bare '%' characters in display names or other parameters.
+func ExtractMagnetBTIH(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) <= len("magnet:") || !strings.EqualFold(trimmed[:len("magnet:")], "magnet:") {
+		return "", false
+	}
+	query := trimmed[len("magnet:"):]
+	if idx := strings.IndexByte(query, '#'); idx >= 0 {
+		query = query[:idx]
+	}
+	query = strings.TrimPrefix(query, "?")
+	for _, part := range strings.Split(query, "&") {
+		key, val, ok := strings.Cut(part, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "xt") {
+			continue
+		}
+		if unescaped, err := url.QueryUnescape(val); err == nil {
+			val = unescaped
+		}
+		val = strings.TrimSpace(val)
+		if len(val) <= len("urn:btih:") || !strings.EqualFold(val[:len("urn:btih:")], "urn:btih:") {
+			continue
+		}
+		hash := strings.TrimSpace(val[len("urn:btih:"):])
+		if hash == "" {
+			continue
+		}
+		if len(hash) == 32 {
+			if decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(hash)); err == nil && len(decoded) == 20 {
+				return hex.EncodeToString(decoded), true
+			}
+		}
+		return strings.ToLower(hash), true
+	}
+	return "", false
+}
+
+func normalize115OfflineURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if btih, ok := ExtractMagnetBTIH(trimmed); ok {
+		return "magnet:" + btih, true
+	}
+	if len(trimmed) > len("ed2k://") && strings.EqualFold(trimmed[:len("ed2k://")], "ed2k://") {
+		rest := trimmed[len("ed2k://"):]
+		parts := strings.Split(rest, "|")
+		for index := 0; index+3 < len(parts); index++ {
+			if strings.EqualFold(strings.TrimSpace(parts[index]), "file") {
+				size := strings.TrimSpace(parts[index+2])
+				hash := strings.ToLower(strings.TrimSpace(parts[index+3]))
+				if size != "" && hash != "" {
+					return "ed2k:" + size + ":" + hash, true
+				}
+				break
+			}
+		}
+	}
+	return "", false
+}
+
+func sameOfflineURLScheme(a, b string) bool {
+	scheme := func(raw string) string {
+		trimmed := strings.TrimSpace(raw)
+		if len(trimmed) > len("ed2k://") && strings.EqualFold(trimmed[:len("ed2k://")], "ed2k://") {
+			return "ed2k"
+		}
+		if len(trimmed) > len("magnet:") && strings.EqualFold(trimmed[:len("magnet:")], "magnet:") {
+			return "magnet"
+		}
+		if idx := strings.IndexByte(trimmed, ':'); idx > 0 {
+			return strings.ToLower(trimmed[:idx])
+		}
+		return ""
+	}
+	sa, sb := scheme(a), scheme(b)
+	return sa != "" && sa == sb
+}
+
+func classify115Receipt(receipt Open115Receipt) mapped115Receipt {
+	if receipt.State == nil {
+		return mapped115Receipt{err: errors.New("115 Open returned a receipt without a result state")}
+	}
+	if *receipt.State && strings.TrimSpace(receipt.InfoHash) != "" {
+		return mapped115Receipt{accepted: true, hash: receipt.InfoHash}
+	}
+	if !*receipt.State {
+		if strings.TrimSpace(receipt.InfoHash) == "" || receipt.Code != 0 || strings.TrimSpace(receipt.Message) != "" {
+			return mapped115Receipt{
+				rejected: true,
+				err:      fmt.Errorf("115 Open rejected the offline task (code %d): %s", receipt.Code, receipt.Message),
+			}
+		}
+	}
+	return mapped115Receipt{err: errors.New("115 Open returned an invalid batch receipt")}
+}
+
 func map115Receipts(tasks []*DownloadTask, receipts []Open115Receipt) map[string]mapped115Receipt {
 	result := make(map[string]mapped115Receipt, len(tasks))
 	if len(receipts) > len(tasks) {
@@ -540,74 +668,121 @@ func map115Receipts(tasks []*DownloadTask, receipts []Open115Receipt) map[string
 		}
 		return result
 	}
-	expected := make(map[string][]*DownloadTask, len(tasks))
-	for _, download := range tasks {
-		expected[download.Url] = append(expected[download.Url], download)
+	matchedTask := make([]bool, len(tasks))
+	usedReceipt := make([]bool, len(receipts))
+
+	exactTasks := make(map[string][]int, len(tasks))
+	for index, download := range tasks {
+		exactTasks[download.Url] = append(exactTasks[download.Url], index)
 	}
-	provided := make(map[string][]Open115Receipt, len(receipts))
-	var unbound []Open115Receipt
-	for _, receipt := range receipts {
-		if receipt.URL == "" {
-			unbound = append(unbound, receipt)
+	for urlStr, taskIdxs := range exactTasks {
+		if len(taskIdxs) <= 1 {
 			continue
 		}
-		if _, exists := expected[receipt.URL]; !exists {
-			for _, download := range tasks {
-				result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned a receipt for an unexpected URL")}
-			}
-			return result
+		for _, taskIdx := range taskIdxs {
+			matchedTask[taskIdx] = true
+			result[tasks[taskIdx].GetID()] = mapped115Receipt{err: errors.New("115 Open returned ambiguous receipts for duplicate URLs")}
 		}
-		provided[receipt.URL] = append(provided[receipt.URL], receipt)
-	}
-	var unmatched []*DownloadTask
-	for url, downloads := range expected {
-		matches := provided[url]
-		if len(downloads) > 1 {
-			for _, download := range downloads {
-				result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned ambiguous receipts for duplicate URLs")}
+		for receiptIdx, receipt := range receipts {
+			if receipt.URL == urlStr {
+				usedReceipt[receiptIdx] = true
 			}
+		}
+	}
+
+	// Stage 1: Exact URL match.
+	exactReceipts := make(map[string][]int, len(receipts))
+	for receiptIdx, receipt := range receipts {
+		if usedReceipt[receiptIdx] || receipt.URL == "" {
 			continue
 		}
+		exactReceipts[receipt.URL] = append(exactReceipts[receipt.URL], receiptIdx)
+	}
+	for taskIdx, download := range tasks {
+		if matchedTask[taskIdx] {
+			continue
+		}
+		matches := exactReceipts[download.Url]
 		if len(matches) == 0 {
-			unmatched = append(unmatched, downloads...)
 			continue
 		}
-		if len(downloads) != len(matches) {
-			for _, download := range downloads {
-				result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned an incomplete or ambiguous batch receipt")}
-			}
+		if len(matches) == 1 {
+			receiptIdx := matches[0]
+			matchedTask[taskIdx] = true
+			usedReceipt[receiptIdx] = true
+			result[download.GetID()] = classify115Receipt(receipts[receiptIdx])
 			continue
 		}
-		receipt := matches[0]
-		download := downloads[0]
-		if receipt.State == nil {
-			result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned a receipt without a result state")}
-		} else if *receipt.State && strings.TrimSpace(receipt.InfoHash) != "" {
-			result[download.GetID()] = mapped115Receipt{accepted: true, hash: receipt.InfoHash}
-		} else if !*receipt.State && receipt.InfoHash == "" {
-			result[download.GetID()] = mapped115Receipt{
-				rejected: true, err: fmt.Errorf("115 Open rejected the offline task (code %d): %s", receipt.Code, receipt.Message),
-			}
-		} else {
-			result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned an invalid batch receipt")}
+		matchedTask[taskIdx] = true
+		for _, receiptIdx := range matches {
+			usedReceipt[receiptIdx] = true
+		}
+		result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned an incomplete or ambiguous batch receipt")}
+	}
+
+	// Stage 2: Normalized URL match (ed2k size+hash, magnet lowercase BTIH).
+	normTasks := make(map[string][]int)
+	for taskIdx, download := range tasks {
+		if matchedTask[taskIdx] {
+			continue
+		}
+		if key, ok := normalize115OfflineURL(download.Url); ok {
+			normTasks[key] = append(normTasks[key], taskIdx)
 		}
 	}
-	if len(unmatched) == 1 && len(unbound) == 1 {
-		receipt, download := unbound[0], unmatched[0]
-		if receipt.State != nil && *receipt.State && strings.TrimSpace(receipt.InfoHash) != "" {
-			result[download.GetID()] = mapped115Receipt{accepted: true, hash: receipt.InfoHash}
-		} else if receipt.State != nil && !*receipt.State && receipt.InfoHash == "" {
-			result[download.GetID()] = mapped115Receipt{
-				rejected: true, err: fmt.Errorf("115 Open rejected the offline task (code %d): %s", receipt.Code, receipt.Message),
-			}
-		} else {
-			result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned an invalid batch receipt")}
+	normReceipts := make(map[string][]int)
+	for receiptIdx, receipt := range receipts {
+		if usedReceipt[receiptIdx] || receipt.URL == "" {
+			continue
 		}
-	} else if len(unmatched) != 0 || len(unbound) != 0 {
-		for _, download := range unmatched {
-			result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open returned an incomplete or ambiguous batch receipt")}
+		if key, ok := normalize115OfflineURL(receipt.URL); ok {
+			normReceipts[key] = append(normReceipts[key], receiptIdx)
 		}
 	}
+	for key, taskIdxs := range normTasks {
+		receiptIdxs := normReceipts[key]
+		if len(receiptIdxs) == 0 {
+			continue
+		}
+		if len(taskIdxs) == 1 && len(receiptIdxs) == 1 {
+			taskIdx, receiptIdx := taskIdxs[0], receiptIdxs[0]
+			matchedTask[taskIdx] = true
+			usedReceipt[receiptIdx] = true
+			result[tasks[taskIdx].GetID()] = classify115Receipt(receipts[receiptIdx])
+			continue
+		}
+		for _, taskIdx := range taskIdxs {
+			matchedTask[taskIdx] = true
+			result[tasks[taskIdx].GetID()] = mapped115Receipt{err: errors.New("115 Open returned an incomplete or ambiguous batch receipt")}
+		}
+		for _, receiptIdx := range receiptIdxs {
+			usedReceipt[receiptIdx] = true
+		}
+	}
+
+	// Stage 3: Unique unambiguous fallback (single missing URL or matching request index).
+	var remTasks, remReceipts []int
+	for taskIdx := range tasks {
+		if !matchedTask[taskIdx] {
+			remTasks = append(remTasks, taskIdx)
+		}
+	}
+	for receiptIdx := range receipts {
+		if !usedReceipt[receiptIdx] {
+			remReceipts = append(remReceipts, receiptIdx)
+		}
+	}
+	if len(remTasks) == 1 && len(remReceipts) == 1 {
+		taskIdx, receiptIdx := remTasks[0], remReceipts[0]
+		receipt := receipts[receiptIdx]
+		if receipt.URL == "" || (len(receipts) == len(tasks) && receiptIdx == taskIdx && sameOfflineURLScheme(tasks[taskIdx].Url, receipt.URL)) {
+			matchedTask[taskIdx] = true
+			usedReceipt[receiptIdx] = true
+			result[tasks[taskIdx].GetID()] = classify115Receipt(receipt)
+		}
+	}
+
+	// Stage 4: Reject duplicate cloud hashes without discarding unrelated tasks.
 	seenHashes := make(map[string]string)
 	for taskID, receipt := range result {
 		if !receipt.accepted {

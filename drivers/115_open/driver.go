@@ -337,20 +337,40 @@ func (d *Open115) MoveBatch(ctx context.Context, srcObjs []model.Obj, dstDir mod
 	if len(ids) == 0 {
 		return results, nil
 	}
-	if err := d.WaitLimit(ctx); err != nil {
-		return results, err
+	markRemaining := func(remIDs []string, err error) {
+		for _, id := range remIDs {
+			for _, index := range resultIndices[id] {
+				results[index] = err
+			}
+		}
 	}
-	response, err := d.client.Move(ctx, &sdk.MoveReq{
-		FileIDs: strings.Join(ids, ","),
-		ToCid:   dstDir.GetID(),
-	})
-	if err != nil {
-		return nil, err
-	}
-	moveErrors := moveBatchResponseErrors(response, ids)
-	for id, indices := range resultIndices {
-		for _, index := range indices {
-			results[index] = moveErrors[id]
+	for start := 0; start < len(ids); start += open115MoveBatchChunkSize {
+		end := min(start+open115MoveBatchChunkSize, len(ids))
+		chunkIDs := ids[start:end]
+		if err := d.WaitLimit(ctx); err != nil {
+			if start == 0 {
+				return results, err
+			}
+			markRemaining(ids[start:], err)
+			return results, nil
+		}
+		response, err := d.client.Move(ctx, &sdk.MoveReq{
+			FileIDs: strings.Join(chunkIDs, ","),
+			ToCid:   dstDir.GetID(),
+		})
+		if err != nil {
+			if start == 0 {
+				return nil, err
+			}
+			markRemaining(ids[start:], err)
+			return results, nil
+		}
+		moveErrors := moveBatchResponseErrors(response, chunkIDs)
+		for _, id := range chunkIDs {
+			itemErr := moveErrors[id]
+			for _, index := range resultIndices[id] {
+				results[index] = itemErr
+			}
 		}
 	}
 	return results, nil
@@ -449,25 +469,44 @@ func (d *Open115) RemoveBatch(ctx context.Context, objs []model.Obj) ([]error, e
 			}
 		}
 	}
-	for groupIndex, group := range groups {
-		if err := d.WaitLimit(ctx); err != nil {
-			markUnsubmittedGroups(groupIndex, err)
-			break
-		}
-		deletedIDs, err := d.client.DelFile(ctx, &sdk.DelFileReq{
-			FileIDs:  strings.Join(group.ids, ","),
-			ParentID: group.parentID,
-		})
-		if err != nil {
-			markUnsubmittedGroups(groupIndex, err)
-			break
-		}
-		deleteErrors := batchResponseErrorForIDs(group.ids, deletedIDs, "deletion")
-		for id, indices := range group.indices {
-			itemErr := deleteErrors[id]
-			for _, index := range indices {
-				results[index] = itemErr
+	markUnsubmittedIDs := func(group deleteGroup, remIDs []string, err error) {
+		for _, id := range remIDs {
+			for _, index := range group.indices[id] {
+				results[index] = err
 			}
+		}
+	}
+	failed := false
+	for groupIndex, group := range groups {
+		for start := 0; start < len(group.ids); start += open115RemoveBatchChunkSize {
+			end := min(start+open115RemoveBatchChunkSize, len(group.ids))
+			chunkIDs := group.ids[start:end]
+			if err := d.WaitLimit(ctx); err != nil {
+				markUnsubmittedIDs(group, group.ids[start:], err)
+				markUnsubmittedGroups(groupIndex+1, err)
+				failed = true
+				break
+			}
+			deletedIDs, err := d.client.DelFile(ctx, &sdk.DelFileReq{
+				FileIDs:  strings.Join(chunkIDs, ","),
+				ParentID: group.parentID,
+			})
+			if err != nil {
+				markUnsubmittedIDs(group, group.ids[start:], err)
+				markUnsubmittedGroups(groupIndex+1, err)
+				failed = true
+				break
+			}
+			deleteErrors := batchResponseErrorForIDs(chunkIDs, deletedIDs, "deletion")
+			for _, id := range chunkIDs {
+				itemErr := deleteErrors[id]
+				for _, index := range group.indices[id] {
+					results[index] = itemErr
+				}
+			}
+		}
+		if failed {
+			break
 		}
 	}
 	return results, nil

@@ -14,7 +14,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
-	"net/url"
 	stdpath "path"
 )
 
@@ -440,14 +439,20 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 	}
 
 	urlCounts := make(map[string]int, len(created))
+	btihCounts := make(map[string]int, len(created))
 	for _, download := range created {
 		urlCounts[download.Url]++
+		if btih, ok := tool.ExtractMagnetBTIH(download.Url); ok {
+			btihCounts[btih]++
+		}
 	}
 	batchable := len(created) > 1 && (setting.GetStr(conf.Pan115OpenTempDir) != "" || created[0].TempDir == created[0].DstDirPath)
 	batchTasks := make([]*tool.DownloadTask, 0, len(created))
 	batchIndexes := make([]int, 0, len(created))
 	for _, download := range created {
+		btih, hasBTIH := tool.ExtractMagnetBTIH(download.Url)
 		if !batchable || !download.Is115Open() || !isBatchable115OfflineURL(download.Url) || urlCounts[download.Url] != 1 ||
+			(hasBTIH && btihCounts[btih] != 1) ||
 			stdpath.Dir(download.TempDir) != stdpath.Dir(created[0].TempDir) || download.Creator == nil || created[0].Creator == nil ||
 			download.Creator.ID != created[0].Creator.ID || download.DstDirPath != created[0].DstDirPath || download.DeletePolicy != created[0].DeletePolicy {
 			continue
@@ -517,6 +522,11 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 			if firstErr == nil {
 				firstErr = err
 			}
+			for _, download := range persistedBatch {
+				result := &results[taskIndexes[download]]
+				result.Error = common.ErrorMessage(err)
+				result.TaskID = ""
+			}
 		} else {
 			batchEnqueued = true
 			for _, download := range persistedBatch {
@@ -529,6 +539,11 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 			if firstErr == nil {
 				firstErr = err
 			}
+			for _, download := range persistedBatch {
+				result := &results[taskIndexes[download]]
+				result.Error = common.ErrorMessage(err)
+				result.TaskID = ""
+			}
 			persistedBatch = nil
 		}
 	}
@@ -540,10 +555,16 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 			continue
 		}
 		if err := tool.EnqueueDownloadTask(download); err != nil {
+			result := &results[taskIndexes[download]]
+			result.Error = common.ErrorMessage(err)
+			result.TaskID = ""
 			if firstErr == nil {
 				firstErr = err
 			}
 		} else {
+			result := &results[taskIndexes[download]]
+			result.TaskID = download.GetID()
+			result.Error = ""
 			tasks = append(tasks, download)
 		}
 	}
@@ -570,8 +591,18 @@ func isBatchable115OfflineURL(raw string) bool {
 	if len(trimmed) > len("ed2k://") && strings.EqualFold(trimmed[:len("ed2k://")], "ed2k://") {
 		return true
 	}
-	parsedURL, err := url.Parse(trimmed)
-	return err == nil && strings.EqualFold(parsedURL.Scheme, "magnet")
+	if len(trimmed) > len("magnet:") && strings.EqualFold(trimmed[:len("magnet:")], "magnet:") {
+		rest := strings.TrimSpace(trimmed[len("magnet:"):])
+		if rest == "" || rest == "?" {
+			return false
+		}
+		if strings.HasPrefix(rest, "?") {
+			_, ok := tool.ExtractMagnetBTIH(trimmed)
+			return ok
+		}
+		return true
+	}
+	return false
 }
 
 func commonTempDirMatch(tasks []*tool.DownloadTask) bool {

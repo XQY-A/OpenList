@@ -651,6 +651,11 @@ func TestIsBatchable115OfflineURL(t *testing.T) {
 	}{
 		{name: "magnet lowercase", raw: "magnet:?xt=urn:btih:0123456789abcdef", want: true},
 		{name: "magnet uppercase", raw: "MAGNET:?xt=urn:btih:0123456789abcdef", want: true},
+		{name: "magnet with bare percent in dn", raw: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=100%Pure Movie", want: true},
+		{name: "magnet bare prefix", raw: "magnet:", want: false},
+		{name: "magnet empty query", raw: "magnet:?", want: false},
+		{name: "magnet empty btih", raw: "magnet:?xt=urn:btih:&dn=foo", want: false},
+		{name: "magnet with newline", raw: "magnet:?xt=urn:btih:0123456789abcdef\n&dn=foo", want: false},
 		{name: "ed2k with pipes", raw: "ed2k://|file|movie.mkv|1024|0123456789ABCDEF0123456789ABCDEF|/", want: true},
 		{name: "ed2k uppercase", raw: "ED2K://|file|movie.mkv|1024|0123456789ABCDEF0123456789ABCDEF|/", want: true},
 		{name: "ed2k bare prefix", raw: "ed2k://", want: false},
@@ -1021,5 +1026,102 @@ func TestOtherAddDownloadKeepsBatchBehavior(t *testing.T) {
 				t.Fatalf("existing success behavior changed: %#v, created %d", result, len(manager.GetAll()))
 			}
 		})
+	}
+}
+
+func Test115AddDownloadDeduplicatesMagnetByBTIHAndAllowsBarePercent(t *testing.T) {
+	mount, manager := setup115AddDownload(t, &settingsTool{name: tool.Open115Name})
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}})
+	})
+	owner := &model.User{ID: 101, Username: "btih dedup", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	urls := []string{
+		"magnet:?xt=urn:btih:AABBCCDD00112233445566778899AABBCCDD0011&dn=Copy1",
+		"magnet:?xt=urn:btih:aabbccdd00112233445566778899aabbccdd0011&dn=Copy2&tr=udp://tracker",
+		"magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=100%Pure",
+		"magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=Clean",
+	}
+	response := requestAddDownload(t, owner, AddOfflineDownloadReq{Urls: urls, Path: mount, Tool: tool.Open115Name})
+	if response.Code != 200 || len(manager.GetAll()) != 4 {
+		t.Fatalf("response = %#v, tasks = %d", response, len(manager.GetAll()))
+	}
+	var data struct {
+		Results []addOfflineDownloadResult `json:"results"`
+	}
+	if err := json.Unmarshal(response.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	rec0, err := db.GetOfflineDownload115Task(data.Results[0].TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec1, err := db.GetOfflineDownload115Task(data.Results[1].TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, err := db.GetOfflineDownload115Task(data.Results[2].TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec3, err := db.GetOfflineDownload115Task(data.Results[3].TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec0.BatchID != "" || rec1.BatchID != "" {
+		t.Fatalf("same-BTIH magnets should not be batched: rec0=%q rec1=%q", rec0.BatchID, rec1.BatchID)
+	}
+	if rec2.BatchID == "" || rec2.BatchID != rec3.BatchID || rec2.BatchSize != 2 || rec3.BatchSize != 2 {
+		t.Fatalf("unique magnets (including bare %%) should be batched together: rec2=%+v rec3=%+v", rec2, rec3)
+	}
+}
+
+func Test115AddDownloadEnqueueFailureClearsTaskIDAndSetsError(t *testing.T) {
+	mount, _ := setup115AddDownload(t, &settingsTool{name: tool.Open115Name})
+	previousTempDir := setting.GetStr(conf.Pan115OpenTempDir)
+	if err := op.SaveSettingItems([]model.SettingItem{{
+		Key: conf.Pan115OpenTempDir, Value: mount, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = op.SaveSettingItems([]model.SettingItem{{
+			Key: conf.Pan115OpenTempDir, Value: previousTempDir, Type: conf.TypeString, Group: model.OFFLINE_DOWNLOAD, Flag: model.PRIVATE,
+		}})
+	})
+	// Nil manager forces EnqueueOpen115Batch and EnqueueDownloadTask to fail.
+	tool.DownloadTaskManager = nil
+	owner := &model.User{ID: 101, Username: "enqueue fail", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
+	response := requestAddDownload(t, owner, AddOfflineDownloadReq{
+		Urls: []string{
+			"magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+			"magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+		},
+		Path: mount, Tool: tool.Open115Name,
+	})
+	if response.Code != 500 {
+		t.Fatalf("response code = %d, want 500", response.Code)
+	}
+	var data struct {
+		Tasks   []json.RawMessage          `json:"tasks"`
+		Results []addOfflineDownloadResult `json:"results"`
+	}
+	if err := json.Unmarshal(response.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Tasks) != 0 || len(data.Results) != 2 {
+		t.Fatalf("unexpected data: tasks=%d results=%+v", len(data.Tasks), data.Results)
+	}
+	for i, res := range data.Results {
+		if res.TaskID != "" || res.Error == "" {
+			t.Fatalf("results[%d] = %+v, want empty task_id and non-empty error", i, res)
+		}
 	}
 }

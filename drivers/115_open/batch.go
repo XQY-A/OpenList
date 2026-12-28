@@ -23,11 +23,58 @@ func moveBatchResultStatus(value any) (bool, bool) {
 	return false, false
 }
 
+const (
+	open115MoveBatchChunkSize   = 100
+	open115RemoveBatchChunkSize = 100
+)
+
+func isEmptyMoveBatchFailureMap(fields map[string]any) bool {
+	if len(fields) == 0 {
+		return true
+	}
+	for key, val := range fields {
+		switch key {
+		case "failed_ids", "failed", "fail", "errors":
+			if val == nil {
+				continue
+			}
+			switch v := val.(type) {
+			case []any:
+				if len(v) != 0 {
+					return false
+				}
+			case []string:
+				if len(v) != 0 {
+					return false
+				}
+			case map[string]any:
+				if len(v) != 0 {
+					return false
+				}
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func moveBatchResponseErrors(response any, ids []string) map[string]error {
+	if response == nil {
+		return map[string]error{}
+	}
 	if records, ok := response.([]any); ok && len(records) == 0 {
 		return map[string]error{}
 	}
 	if records, ok := response.([]string); ok && len(records) == 0 {
+		return map[string]error{}
+	}
+	if text, ok := response.(string); ok && strings.TrimSpace(text) == "" {
+		return map[string]error{}
+	}
+	if fields, ok := response.(map[string]any); ok && isEmptyMoveBatchFailureMap(fields) {
 		return map[string]error{}
 	}
 	knownIDs := make(map[string]struct{}, len(ids))

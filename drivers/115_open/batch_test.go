@@ -2,6 +2,7 @@ package _115_open
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -332,5 +333,128 @@ func TestRemoveBatchOfficialEmptyDataMeansAccepted(t *testing.T) {
 	})
 	if err != nil || len(results) != 2 || results[0] != nil || results[1] != nil {
 		t.Fatalf("RemoveBatch() = (%#v, %v), want both items accepted", results, err)
+	}
+}
+
+func TestMoveBatchCompatibleEmptyResponses(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		response string
+	}{
+		{name: "null data", response: `{"state":true,"data":null}`},
+		{name: "empty object", response: `{"state":true,"data":{}}`},
+		{name: "empty string", response: `{"state":true,"data":""}`},
+		{name: "empty failed_ids", response: `{"state":true,"data":{"failed_ids":[]}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newTestDriver(t, "", "")
+			useOpen115BatchResponse(t, d, func(*http.Request) string {
+				return tt.response
+			})
+			results, err := d.MoveBatch(context.Background(), []model.Obj{
+				&Obj{Fid: "move-a"},
+				&Obj{Fid: "move-b"},
+			}, &Obj{Fid: "destination"})
+			if err != nil || len(results) != 2 || results[0] != nil || results[1] != nil {
+				t.Fatalf("MoveBatch(%s) = (%#v, %v), want both items accepted", tt.name, results, err)
+			}
+		})
+	}
+}
+
+func TestMoveBatchChunksLargeRequests(t *testing.T) {
+	d := newTestDriver(t, "", "")
+	const total = 250
+	objs := make([]model.Obj, total)
+	for i := range total {
+		objs[i] = &Obj{Fid: fmt.Sprintf("move-%03d", i)}
+	}
+	var chunkSizes []int
+	useOpen115BatchResponse(t, d, func(request *http.Request) string {
+		if err := request.ParseForm(); err != nil {
+			t.Fatalf("parse form: %v", err)
+		}
+		ids := strings.Split(request.Form.Get("file_ids"), ",")
+		chunkSizes = append(chunkSizes, len(ids))
+		return `{"state":true,"data":[]}`
+	})
+	results, err := d.MoveBatch(context.Background(), objs, &Obj{Fid: "destination"})
+	if err != nil {
+		t.Fatalf("MoveBatch() error = %v", err)
+	}
+	if len(chunkSizes) != 3 || chunkSizes[0] != 100 || chunkSizes[1] != 100 || chunkSizes[2] != 50 {
+		t.Fatalf("chunk sizes = %v, want [100 100 50]", chunkSizes)
+	}
+	for i, itemErr := range results {
+		if itemErr != nil {
+			t.Fatalf("results[%d] = %v, want nil", i, itemErr)
+		}
+	}
+
+	// Failure on second chunk preserves first chunk results and marks remaining items failed.
+	calls := 0
+	useOpen115BatchResponse(t, d, func(*http.Request) string {
+		calls++
+		if calls == 1 {
+			return `{"state":true,"data":[]}`
+		}
+		return `{"state":false,"message":"chunk 2 rejected"}`
+	})
+	results, err = d.MoveBatch(context.Background(), objs, &Obj{Fid: "destination"})
+	if err != nil {
+		t.Fatalf("MoveBatch() aggregate error = %v, want nil with per-item errors", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+	if results[99] != nil || results[100] == nil || results[249] == nil {
+		t.Fatalf("unexpected chunk failure results: [99]=%v [100]=%v [249]=%v", results[99], results[100], results[249])
+	}
+}
+
+func TestRemoveBatchChunksLargeParentGroup(t *testing.T) {
+	d := newTestDriver(t, "", "")
+	const total = 250
+	objs := make([]model.Obj, total)
+	for i := range total {
+		objs[i] = &Obj{Fid: fmt.Sprintf("del-%03d", i), Pid: "parent-big"}
+	}
+	var chunkSizes []int
+	useOpen115BatchResponse(t, d, func(request *http.Request) string {
+		if err := request.ParseForm(); err != nil {
+			t.Fatalf("parse form: %v", err)
+		}
+		ids := strings.Split(request.Form.Get("file_ids"), ",")
+		chunkSizes = append(chunkSizes, len(ids))
+		return `{"state":true,"data":[]}`
+	})
+	results, err := d.RemoveBatch(context.Background(), objs)
+	if err != nil {
+		t.Fatalf("RemoveBatch() error = %v", err)
+	}
+	if len(chunkSizes) != 3 || chunkSizes[0] != 100 || chunkSizes[1] != 100 || chunkSizes[2] != 50 {
+		t.Fatalf("chunk sizes = %v, want [100 100 50]", chunkSizes)
+	}
+	for i, itemErr := range results {
+		if itemErr != nil {
+			t.Fatalf("results[%d] = %v, want nil", i, itemErr)
+		}
+	}
+
+	// Failure on second chunk preserves chunk 1 and marks chunks 2 & 3 failed.
+	calls := 0
+	useOpen115BatchResponse(t, d, func(*http.Request) string {
+		calls++
+		if calls == 1 {
+			return `{"state":true,"data":[]}`
+		}
+		return `{"state":false,"message":"chunk 2 rejected"}`
+	})
+	results, err = d.RemoveBatch(context.Background(), objs)
+	if err != nil {
+		t.Fatalf("RemoveBatch() aggregate error = %v", err)
+	}
+	if calls != 2 || results[99] != nil || results[100] == nil || results[249] == nil {
+		t.Fatalf("unexpected chunk failure: calls=%d [99]=%v [100]=%v [249]=%v", calls, results[99], results[100], results[249])
 	}
 }

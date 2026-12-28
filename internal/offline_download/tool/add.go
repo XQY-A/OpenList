@@ -227,6 +227,9 @@ func EnqueueDownloadTask(download *DownloadTask) error {
 	if download == nil {
 		return errors.New("offline download task is required")
 	}
+	if DownloadTaskManager == nil {
+		return errors.New("offline download task manager is not initialized")
+	}
 	DownloadTaskManager.Add(download)
 	return nil
 }

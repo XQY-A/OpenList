@@ -110,7 +110,7 @@ func (o *Open115) Prepare(ctx context.Context, tempDir string) (*tool.Open115Sub
 			result := make([]tool.Open115Receipt, len(receipts))
 			for i, receipt := range receipts {
 				result[i] = tool.Open115Receipt{
-					State: receipt.State, Code: receipt.Code, Message: receipt.Message, InfoHash: receipt.InfoHash, URL: receipt.URL,
+					State: receipt.State, Code: int64(receipt.Code), Message: receipt.Message, InfoHash: receipt.InfoHash, URL: receipt.URL,
 				}
 			}
 			return result, nil

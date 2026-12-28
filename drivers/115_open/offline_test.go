@@ -784,3 +784,92 @@ func TestOfflineLookupRejectsMalformedHTTPResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestOfflineAddReceiptFlexibleCodeUnmarshal(t *testing.T) {
+	raw := `[
+		{"state":false,"code":10008,"message":"num","url":"magnet:?xt=urn:btih:1"},
+		{"state":false,"code":"10008","message":"str-num","url":"magnet:?xt=urn:btih:2"},
+		{"state":false,"code":"","message":"empty-str","url":"magnet:?xt=urn:btih:3"},
+		{"state":false,"code":"ERR_QUOTA","message":"non-numeric","url":"magnet:?xt=urn:btih:4"},
+		{"state":true,"code":null,"info_hash":"h5","url":"magnet:?xt=urn:btih:5"}
+	]`
+	var receipts []OfflineAddReceipt
+	if err := json.Unmarshal([]byte(raw), &receipts); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	wantCodes := []FlexibleInt64{10008, 10008, 0, 0, 0}
+	if len(receipts) != len(wantCodes) {
+		t.Fatalf("receipts len = %d, want %d", len(receipts), len(wantCodes))
+	}
+	for i, want := range wantCodes {
+		if receipts[i].Code != want {
+			t.Errorf("receipts[%d].Code = %d, want %d", i, receipts[i].Code, want)
+		}
+	}
+}
+
+func TestAddOfflineTasksForAccountChunksLargeBatches(t *testing.T) {
+	const total = 250
+	uris := make([]string, total)
+	for i := range total {
+		uris[i] = fmt.Sprintf("magnet:?xt=urn:btih:%040x", i+1)
+	}
+	var chunkSizes []int
+	d := newOfflineTestDriver(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(r.Form.Get("urls"), "\n")
+		chunkSizes = append(chunkSizes, len(lines))
+		resp := make([]map[string]any, 0, len(lines))
+		for _, u := range lines {
+			resp = append(resp, map[string]any{
+				"state":     true,
+				"info_hash": "hash-" + u[len(u)-8:],
+				"url":       u,
+			})
+		}
+		body, _ := json.Marshal(map[string]any{"state": true, "data": resp})
+		_, _ = w.Write(body)
+	})
+	receipts, err := d.AddOfflineTasksForAccount(context.Background(), "12345", uris, &model.Object{ID: "987", IsFolder: true})
+	if err != nil {
+		t.Fatalf("AddOfflineTasksForAccount() error = %v", err)
+	}
+	if !reflect.DeepEqual(chunkSizes, []int{100, 100, 50}) {
+		t.Fatalf("chunk sizes = %v, want [100 100 50]", chunkSizes)
+	}
+	if len(receipts) != total {
+		t.Fatalf("receipts len = %d, want %d", len(receipts), total)
+	}
+
+	// Refusal on chunk 2 preserves chunk 1 receipts and synthesizes rejections for remaining URIs.
+	var calls int
+	d2 := newOfflineTestDriver(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(r.Form.Get("urls"), "\n")
+		if calls == 1 {
+			resp := make([]map[string]any, 0, len(lines))
+			for _, u := range lines {
+				resp = append(resp, map[string]any{"state": true, "info_hash": "h-" + u[len(u)-8:], "url": u})
+			}
+			body, _ := json.Marshal(map[string]any{"state": true, "data": resp})
+			_, _ = w.Write(body)
+			return
+		}
+		_, _ = io.WriteString(w, `{"state":false,"code":10008,"message":"quota exceeded"}`)
+	})
+	receipts, err = d2.AddOfflineTasksForAccount(context.Background(), "12345", uris, &model.Object{ID: "987", IsFolder: true})
+	if err != nil {
+		t.Fatalf("chunk 2 refusal returned aggregate error: %v", err)
+	}
+	if calls != 2 || len(receipts) != total {
+		t.Fatalf("calls = %d, receipts = %d; want 2 and %d", calls, len(receipts), total)
+	}
+	if receipts[99].State == nil || !*receipts[99].State || receipts[100].State == nil || *receipts[100].State || receipts[100].Code != 10008 {
+		t.Fatalf("unexpected chunk boundary receipts: [99]=%+v [100]=%+v", receipts[99], receipts[100])
+	}
+}

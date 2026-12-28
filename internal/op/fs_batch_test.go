@@ -168,3 +168,30 @@ func TestBatchOperationsFallBackForDriversWithoutBatchCapabilities(t *testing.T)
 		t.Fatalf("calls = move %d, remove %d, batch move %#v, batch remove %#v", inner.singleMoveCalls, inner.singleRemoveCalls, inner.moveBatchIDs, inner.removeBatchIDs)
 	}
 }
+
+func TestMoveBatchDuplicateIDsWithLeadingEmptyOrPriorDuplicates(t *testing.T) {
+	t.Run("leading empty shifts preparedMove index", func(t *testing.T) {
+		d := newBatchOperationTestDriver()
+		d.moveBatchResults = []error{errors.New("first failed"), nil}
+		results := MoveBatch(context.Background(), d, []string{"", "/source/first", "/source/second", "/source/first"}, "/destination", []bool{true, true, true, true})
+		if len(results) != 4 || results[0] != nil || results[1] == nil || results[2] != nil || results[3] == nil {
+			t.Fatalf("MoveBatch() results = %#v, want [nil err nil err]", results)
+		}
+	})
+	t.Run("second unique item duplicated after earlier duplicate", func(t *testing.T) {
+		d := newBatchOperationTestDriver()
+		d.moveBatchResults = []error{nil, errors.New("second failed")}
+		results := MoveBatch(context.Background(), d, []string{"/source/first", "/source/first", "/source/second", "/source/second"}, "/destination", []bool{true, true, true, true})
+		if len(results) != 4 || results[0] != nil || results[1] != nil || results[2] == nil || results[3] == nil {
+			t.Fatalf("MoveBatch() results = %#v, want [nil nil err err]", results)
+		}
+	})
+	t.Run("request error propagates to shifted duplicates", func(t *testing.T) {
+		d := newBatchOperationTestDriver()
+		d.moveRequestError = errors.New("request failed")
+		results := MoveBatch(context.Background(), d, []string{"", "/source/first", "/source/first"}, "/destination", []bool{true, true, true})
+		if len(results) != 3 || results[0] != nil || results[1] == nil || results[2] == nil {
+			t.Fatalf("MoveBatch() results = %#v, want [nil err err]", results)
+		}
+	})
+}

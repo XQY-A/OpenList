@@ -694,3 +694,176 @@ func TestOpen115BatchRecoveredCompletedTransferWithCanceledMemberDoesNotCopyAgai
 		t.Fatalf("completed shared transfer was repeated: calls=%d state=%s", calls, batch.transferState)
 	}
 }
+
+func TestMap115ReceiptsNormalizedAndIsolatedFailure(t *testing.T) {
+	urls := []string{
+		"ed2k://|file|Movie%20Name%20100%25.mkv|4096|0123456789ABCDEF0123456789ABCDEF|/",
+		"magnet:?xt=urn:btih:AABBCCDD00112233445566778899AABBCCDD0011&dn=100%Pure&tr=udp://t1",
+		"magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=unmatched",
+	}
+	tasks := make([]*DownloadTask, len(urls))
+	for i, u := range urls {
+		tasks[i], _ = new115BatchTask(fmt.Sprintf("norm-%d", i), i, u, SubmissionPending, len(urls))
+	}
+	receipts := []Open115Receipt{
+		// Rewritten ed2k: decoded spaces, lowercase hash
+		{State: boolPointer(true), InfoHash: "hash-ed2k", URL: "ED2K://|file|Movie Name 100%.mkv|4096|0123456789abcdef0123456789abcdef|/"},
+		// Rewritten magnet: stripped dn/tr, lowercase BTIH
+		{State: boolPointer(true), InfoHash: "hash-magnet", URL: "magnet:?xt=urn:btih:aabbccdd00112233445566778899aabbccdd0011"},
+		// Unrelated unexpected URL: must only fail task 2, never discard task 0 & 1 hashes
+		{State: boolPointer(true), InfoHash: "hash-other", URL: "https://unexpected.invalid/file"},
+	}
+	mapped := map115Receipts(tasks, receipts)
+	if !mapped[tasks[0].GetID()].accepted || mapped[tasks[0].GetID()].hash != "hash-ed2k" {
+		t.Fatalf("task 0 ed2k normalized match failed: %+v", mapped[tasks[0].GetID()])
+	}
+	if !mapped[tasks[1].GetID()].accepted || mapped[tasks[1].GetID()].hash != "hash-magnet" {
+		t.Fatalf("task 1 magnet normalized match failed: %+v", mapped[tasks[1].GetID()])
+	}
+	if mapped[tasks[2].GetID()].err == nil {
+		t.Fatalf("task 2 unexpected URL should fail: %+v", mapped[tasks[2].GetID()])
+	}
+
+	// Unique positional fallback when 1 remaining task & 1 remaining receipt share index and scheme.
+	receipts[2] = Open115Receipt{State: boolPointer(true), InfoHash: "hash-pos", URL: "magnet:?dn=rewritten-without-btih"}
+	mapped = map115Receipts(tasks, receipts)
+	if !mapped[tasks[2].GetID()].accepted || mapped[tasks[2].GetID()].hash != "hash-pos" {
+		t.Fatalf("task 2 unique positional fallback failed: %+v", mapped[tasks[2].GetID()])
+	}
+}
+
+func TestOpen115BatchStateFalseWithInfoHashDoesNotPoisonTransferSafe(t *testing.T) {
+	urls := []string{
+		"magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+		"magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+		"magnet:?xt=urn:btih:3333333333333333333333333333333333333333",
+	}
+	tasks := make([]*DownloadTask, len(urls))
+	for i, u := range urls {
+		tasks[i], _ = new115BatchTask(fmt.Sprintf("exists-%d", i), i, u, SubmissionPending, len(urls))
+	}
+	cloud := &batchSubmissionStub{
+		download115TestTool: &download115TestTool{reference: Open115Reference{StorageID: 12, AccountID: "account-12"}},
+		receipts: []Open115Receipt{
+			{State: boolPointer(true), InfoHash: "hash-0", URL: urls[0]},
+			{State: boolPointer(false), Code: 10008, Message: "task already exists", InfoHash: "existing-hash-1", URL: urls[1]},
+			{State: boolPointer(true), InfoHash: "hash-2", URL: urls[2]},
+		},
+	}
+	batch := &open115Batch{tasks: tasks}
+	for _, download := range tasks {
+		download.tool = cloud
+		download.open115Batch = batch
+	}
+	if err := batch.submit(tasks[0]); err != nil {
+		t.Fatalf("task 0 submit error = %v", err)
+	}
+	if err := batch.submit(tasks[1]); err == nil {
+		t.Fatal("task 1 rejected item should return error")
+	}
+	if err := batch.submit(tasks[2]); err != nil {
+		t.Fatalf("task 2 submit error = %v", err)
+	}
+	if tasks[1].Open115SubmissionState() != SubmissionFailed {
+		t.Fatalf("rejected task state = %s, want %s", tasks[1].Open115SubmissionState(), SubmissionFailed)
+	}
+	if !batch.transferSafe {
+		t.Fatal("single-item state:false rejection with info_hash poisoned batch.transferSafe")
+	}
+}
+
+func TestOpen115BatchTransferUnblockedByFailedMember(t *testing.T) {
+	first, _ := new115BatchTask("failed-member-0", 0, "magnet:first", SubmissionAccepted, 2)
+	second, _ := new115BatchTask("failed-member-1", 1, "magnet:second", SubmissionAccepted, 2)
+	ref := Open115Reference{StorageID: 12, AccountID: "account-12"}
+	_ = first.set115Submission(SubmissionAccepted, "h0", ref)
+	_ = second.set115Submission(SubmissionAccepted, "h1", ref)
+	first.SetState(tache.StateFailed)
+
+	transferCalls := 0
+	batch := &open115Batch{
+		tasks:                []*DownloadTask{first, second},
+		transferSafe:         true,
+		persistTransferState: func(string) error { return nil },
+		transfer:             func(*DownloadTask) error { transferCalls++; return nil },
+	}
+	first.open115Batch, second.open115Batch = batch, batch
+	if err := batch.transferCompleted(second); err != nil {
+		t.Fatalf("transferCompleted() error = %v", err)
+	}
+	if transferCalls != 1 {
+		t.Fatalf("transferCalls = %d, want 1 (failed sibling must not block transfer)", transferCalls)
+	}
+}
+
+func TestOpen115BatchRetryWithUpdatesBatchTaskPointer(t *testing.T) {
+	first, _ := new115BatchTask("retry-ptr-0", 0, "magnet:first", SubmissionAccepted, 2)
+	second, _ := new115BatchTask("retry-ptr-1", 1, "magnet:second", SubmissionAccepted, 2)
+	ref := Open115Reference{StorageID: 12, AccountID: "account-12"}
+	_ = first.set115Submission(SubmissionAccepted, "h0", ref)
+	_ = second.set115Submission(SubmissionAccepted, "h1", ref)
+	first.SetState(tache.StateFailed)
+
+	transferCalls := 0
+	batch := &open115Batch{
+		tasks:                []*DownloadTask{first, second},
+		transferSafe:         true,
+		persistTransferState: func(string) error { return nil },
+		transfer:             func(*DownloadTask) error { transferCalls++; return nil },
+	}
+	first.open115Batch, second.open115Batch = batch, batch
+
+	var retried *DownloadTask
+	if err := first.RetryWith(func(next *DownloadTask) { retried = next }); err != nil {
+		t.Fatalf("RetryWith() error = %v", err)
+	}
+	if retried == nil || batch.tasks[0] != retried {
+		t.Fatalf("batch.tasks[0] was not updated to retried task: got=%p want=%p", batch.tasks[0], retried)
+	}
+	// Second finishes while retried first is still pending -> transfer must wait.
+	if err := batch.transferCompleted(second); err != nil {
+		t.Fatalf("transferCompleted(second) error = %v", err)
+	}
+	if transferCalls != 0 {
+		t.Fatalf("transfer ran before retried task completed: calls=%d", transferCalls)
+	}
+	// Retried first finishes -> transfer runs once.
+	if err := batch.transferCompleted(retried); err != nil {
+		t.Fatalf("transferCompleted(retried) error = %v", err)
+	}
+	if transferCalls != 1 {
+		t.Fatalf("transferCalls = %d, want 1", transferCalls)
+	}
+}
+
+func TestRestore115BatchWithSoftDeletedMemberAllowsTransfer(t *testing.T) {
+	first, _ := new115BatchTask("softdel-0", 0, "magnet:first", SubmissionAccepted, 3)
+	third, _ := new115BatchTask("softdel-2", 2, "magnet:third", SubmissionAccepted, 3)
+	ref := Open115Reference{StorageID: 12, AccountID: "account-12"}
+	_ = first.set115Submission(SubmissionAccepted, "h0", ref)
+	_ = third.set115Submission(SubmissionAccepted, "h2", ref)
+
+	// Member 1 was soft-deleted before restart; only 2 of 3 members survive.
+	if err := restore115Batches([]*DownloadTask{first, third}); err != nil {
+		t.Fatalf("restore115Batches() error = %v", err)
+	}
+	batch := first.open115Batch
+	if !batch.transferSafe {
+		t.Fatal("surviving finalized batch members were locked out of transfer after partial soft-delete")
+	}
+	transferCalls := 0
+	batch.persistTransferState = func(string) error { return nil }
+	batch.transfer = func(*DownloadTask) error { transferCalls++; return nil }
+	if err := batch.transferCompleted(first); err != nil {
+		t.Fatalf("transferCompleted(first) error = %v", err)
+	}
+	if transferCalls != 0 {
+		t.Fatalf("transfer ran prematurely: calls=%d", transferCalls)
+	}
+	if err := batch.transferCompleted(third); err != nil {
+		t.Fatalf("transferCompleted(third) error = %v", err)
+	}
+	if transferCalls != 1 {
+		t.Fatalf("transferCalls = %d, want 1", transferCalls)
+	}
+}

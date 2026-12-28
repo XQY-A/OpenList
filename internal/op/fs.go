@@ -574,9 +574,9 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 	}
 	moveErrors, err := batchMover.MoveBatch(ctx, srcObjs, dstDir)
 	if err != nil {
-		for _, preparedMove := range preparedMoves {
+		for uniqueIndex, preparedMove := range preparedMoves {
 			results[preparedMove.index] = errors.WithStack(err)
-			for _, duplicateIndex := range duplicateIndices[preparedMove.index] {
+			for _, duplicateIndex := range duplicateIndices[uniqueIndex] {
 				results[duplicateIndex] = errors.WithStack(err)
 			}
 		}
@@ -584,18 +584,18 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 	}
 	if len(moveErrors) != len(preparedMoves) {
 		err = errors.Errorf("batch move returned %d results for %d objects", len(moveErrors), len(preparedMoves))
-		for _, preparedMove := range preparedMoves {
+		for uniqueIndex, preparedMove := range preparedMoves {
 			results[preparedMove.index] = errors.WithStack(err)
-			for _, duplicateIndex := range duplicateIndices[preparedMove.index] {
+			for _, duplicateIndex := range duplicateIndices[uniqueIndex] {
 				results[duplicateIndex] = errors.WithStack(err)
 			}
 		}
 		return results
 	}
-	for index, preparedMove := range preparedMoves {
-		itemErr := errors.WithStack(moveErrors[index])
+	for uniqueIndex, preparedMove := range preparedMoves {
+		itemErr := errors.WithStack(moveErrors[uniqueIndex])
 		results[preparedMove.index] = itemErr
-		for _, duplicateIndex := range duplicateIndices[preparedMove.index] {
+		for _, duplicateIndex := range duplicateIndices[uniqueIndex] {
 			results[duplicateIndex] = itemErr
 		}
 		if itemErr != nil {
