@@ -36,7 +36,7 @@ func SaveOfflineDownload115Task(t *model.OfflineDownload115Task) error {
 	}
 	result := db.Model(&model.OfflineDownload115Task{}).
 		Where("task_id = ? AND deleted_at IS NULL", t.TaskID).
-		Select("*").Omit("task_id", "created_at", "deleted_at").Updates(t)
+		Select("*").Omit("task_id", "created_at", "deleted_at", "batch_transfer_state", "batch_transfer_manifest").Updates(t)
 	if result.Error != nil {
 		return errors.WithStack(result.Error)
 	}
@@ -76,13 +76,21 @@ func ResizeOfflineDownload115Batch(batchID string, size int) error {
 }
 
 func SetOfflineDownload115BatchTransferState(batchID, state string) error {
+	return SaveOfflineDownload115BatchTransfer(batchID, state, "")
+}
+
+func SaveOfflineDownload115BatchTransfer(batchID, state, manifest string) error {
 	if batchID == "" || state == "" {
 		return errors.New("115 Open offline download batch transfer state is invalid")
 	}
 	return errors.WithStack(db.Transaction(func(tx *gorm.DB) error {
+		updates := map[string]any{"batch_transfer_state": state, "updated_at": time.Now()}
+		if manifest != "" {
+			updates["batch_transfer_manifest"] = manifest
+		}
 		result := tx.Model(&model.OfflineDownload115Task{}).
 			Where("batch_id = ? AND deleted_at IS NULL", batchID).
-			Updates(map[string]interface{}{"batch_transfer_state": state, "updated_at": time.Now()})
+			Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}

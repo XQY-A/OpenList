@@ -197,6 +197,10 @@ func (t *DownloadTask) setCloudDeleteState(state string, deleteSourceFile bool, 
 // source files. Permissions are checked by the caller, which supplies a task ID
 // rather than accepting a cloud hash or account identity from the request.
 func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile bool) (CloudDeleteResult, error) {
+	return t.deleteCloudRecord(ctx, deleteSourceFile, false)
+}
+
+func (t *DownloadTask) deleteCloudRecord(ctx context.Context, deleteSourceFile, cancelOnly bool) (CloudDeleteResult, error) {
 	// Proving an already-deleted record is absent requires scanning every
 	// rate-limited 115 offline list page, which can exceed open115Timeout.
 	// Keep the outer reconciliation call bounded while capping a first-attempt
@@ -211,7 +215,11 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 
 	t.mu.RLock()
 	allowedErr := t.cloudDeleteAllowedLocked()
+	skip := cancelOnly && (t.canceledForCloudDelete || t.cloudDeleteStateLocked() != CloudDeleteNone)
 	t.mu.RUnlock()
+	if skip {
+		return t.cloudDeleteResult(), nil
+	}
 	if allowedErr != nil {
 		return t.cloudDeleteResult(), allowedErr
 	}
@@ -260,7 +268,9 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 	}
 	// Cancel any active local execution after persisting cleanup ownership so
 	// run115 exits without dispatching a competing cloud deletion.
-	t.cancelForCloudDelete()
+	if !cancelOnly {
+		t.cancelForCloudDelete()
+	}
 	beforeDispatchError := func(cause *CloudDeleteError) (CloudDeleteResult, error) {
 		// No cloud delete has been dispatched yet. A durable rollback lets a
 		// later request try normally. Failure keeps the intent and therefore
@@ -322,6 +332,9 @@ func (t *DownloadTask) DeleteCloudRecord(ctx context.Context, deleteSourceFile b
 	// after cloud confirmation. Losing that evidence would make retry unsafe.
 	if err := t.setCloudDeleteState(CloudDeleteDeleted, deleteSourceFile, fileState); err != nil {
 		return t.cloudDeleteResult(), err
+	}
+	if cancelOnly {
+		return t.cloudDeleteResult(), nil
 	}
 	if deleteSourceFile && fileState != SourceFileDeleteDeleted {
 		return t.cloudDeleteResult(), cloudDeleteConflict("source_file_delete_unconfirmed", "the cloud record is absent but source file deletion has not been confirmed")

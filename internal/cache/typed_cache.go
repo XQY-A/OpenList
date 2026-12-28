@@ -81,6 +81,12 @@ func (c *TypedCache[T]) DeleteKey(key string) {
 	delete(c.entries, key)
 }
 
+func (c *TypedCache[T]) DeleteTree(root string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deletePathTree(c.entries, root)
+}
+
 func (c *TypedCache[T]) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

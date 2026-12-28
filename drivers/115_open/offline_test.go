@@ -808,6 +808,53 @@ func TestOfflineAddReceiptFlexibleCodeUnmarshal(t *testing.T) {
 	}
 }
 
+func TestAddOfflineTasksForAccountDispatchFilter(t *testing.T) {
+	var sent string
+	storage := newOfflineTestDriver(func(writer http.ResponseWriter, request *http.Request) {
+		sent = request.FormValue("urls")
+		_, _ = io.WriteString(writer, `{"state":true,"data":[]}`)
+	})
+	uris := []string{"magnet:first", "magnet:canceled", "magnet:last"}
+	ctx := WithOfflineDispatch(context.Background(), func(index int) bool { return index != 1 })
+	_, err := storage.AddOfflineTasksForAccount(ctx, "12345", uris, &model.Object{ID: "987", IsFolder: true})
+	if err != nil || sent != "magnet:first\nmagnet:last" {
+		t.Fatalf("outgoing urls=%q err=%v", sent, err)
+	}
+}
+
+func TestAddOfflineTasksForAccountCancellationBetweenChunks(t *testing.T) {
+	uris := make([]string, 101)
+	for index := range uris {
+		uris[index] = fmt.Sprintf("magnet:?xt=urn:btih:%040x", index+1)
+	}
+	var requests []string
+	entered, release := make(chan struct{}), make(chan struct{})
+	storage := newOfflineTestDriver(func(writer http.ResponseWriter, request *http.Request) {
+		requests = append(requests, request.FormValue("urls"))
+		if len(requests) == 1 {
+			close(entered)
+			<-release
+		}
+		_, _ = io.WriteString(writer, `{"state":true,"data":[]}`)
+	})
+	tail, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := WithOfflineDispatch(context.Background(), func(index int) bool {
+		return index != 100 || tail.Err() == nil
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := storage.AddOfflineTasksForAccount(ctx, "12345", uris, &model.Object{ID: "987", IsFolder: true})
+		done <- err
+	}()
+	<-entered
+	cancel()
+	close(release)
+	if err := <-done; err != nil || len(requests) != 1 || requests[0] != strings.Join(uris[:100], "\n") {
+		t.Fatalf("outgoing requests=%d sent tail=%v err=%v", len(requests), strings.Contains(requests[0], uris[100]), err)
+	}
+}
+
 func TestAddOfflineTasksForAccountChunksLargeBatches(t *testing.T) {
 	const total = 250
 	uris := make([]string, total)

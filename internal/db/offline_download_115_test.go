@@ -53,6 +53,33 @@ func offlineDownload115Record(taskID string) model.OfflineDownload115Task {
 	}
 }
 
+func TestOfflineDownload115LateSnapshotKeepsTransferState(t *testing.T) {
+	setupOfflineDownload115DB(t)
+	record := offlineDownload115Record("stale")
+	record.BatchID = "shared"
+	if err := CreateOfflineDownload115Task(&record); err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `{"stale":{"episode":"id"}}`
+	if err := SaveOfflineDownload115BatchTransfer(record.BatchID, "completed", manifest); err != nil {
+		t.Fatal(err)
+	}
+	var group sync.WaitGroup
+	for range 8 {
+		snapshot := record
+		group.Go(func() {
+			if err := SaveOfflineDownload115Task(&snapshot); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	saved, err := GetOfflineDownload115Task(record.TaskID)
+	if err != nil || saved.BatchTransferState != "completed" || saved.BatchTransferManifest != manifest {
+		t.Fatalf("late snapshot lost completion: %+v err=%v", saved, err)
+	}
+}
+
 func TestOfflineDownload115SaveReceiptAndZeroValues(t *testing.T) {
 	setupOfflineDownload115DB(t)
 	record := offlineDownload115Record("receipt")

@@ -3,12 +3,70 @@ package op
 import (
 	"context"
 	"errors"
+	"path"
 	"testing"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 )
+
+type subtreeDriver struct {
+	*batchOperationTestDriver
+}
+
+func (storage *subtreeDriver) Config() driver.Config                           { return driver.Config{} }
+func (storage *subtreeDriver) Rename(context.Context, model.Obj, string) error { return nil }
+func (storage *subtreeDriver) List(_ context.Context, dir model.Obj, _ model.ListArgs) ([]model.Obj, error) {
+	return []model.Obj{&model.Object{ID: "kept-id", Name: "episode"}}, nil
+}
+
+func TestDirectoryMutationClearsOrphanCache(t *testing.T) {
+	for _, operation := range []string{"move", "rename", "remove"} {
+		t.Run(operation, func(t *testing.T) {
+			storage := &subtreeDriver{newBatchOperationTestDriver()}
+			storage.storage.MountPath = "/cache-" + operation
+			storage.storage.CacheExpiration = 10
+			defer Cache.DeleteDirectoryTree(storage, "/")
+			ctx := context.Background()
+			for _, name := range []string{"/old", "/old/gap/sub", "/older/gap/sub"} {
+				storage.objects[name] = &model.Object{ID: name, Name: path.Base(name), IsFolder: true}
+			}
+			for _, dir := range []string{"/old/gap/sub", "/older/gap/sub"} {
+				if _, err := List(ctx, storage, dir, model.ListArgs{SkipHook: true}); err != nil {
+					t.Fatal(err)
+				}
+				Cache.linkCache.SetType(Key(storage, dir+"/episode"), "proxy", &objWithLink{})
+			}
+			var err error
+			switch operation {
+			case "move":
+				err = Move(ctx, storage, "/old", "/destination")
+			case "rename":
+				err = Rename(ctx, storage, "/old", "new")
+			case "remove":
+				err = Remove(ctx, storage, "/old")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			delete(storage.objects, "/old/gap/sub")
+			before := storage.singleRemoveCalls
+			if _, ok := Cache.linkCache.GetType(Key(storage, "/old/gap/sub/episode"), "proxy"); ok {
+				t.Error("stale link survived")
+			}
+			if err := Remove(ctx, storage, "/old/gap/sub/episode"); err != nil || storage.singleRemoveCalls != before {
+				t.Errorf("old path reached original ID: calls=%d err=%v", storage.singleRemoveCalls-before, err)
+			}
+			if _, ok := Cache.linkCache.GetType(Key(storage, "/older/gap/sub/episode"), "proxy"); !ok {
+				t.Fatal("sibling link evicted")
+			}
+			if _, err := Get(ctx, storage, "/older/gap/sub/episode"); err != nil {
+				t.Fatal("sibling directory evicted")
+			}
+		})
+	}
+}
 
 type batchOperationTestDriver struct {
 	storage            model.Storage

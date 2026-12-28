@@ -61,6 +61,9 @@ func (t *DownloadTask) SetState(state tache.State) {
 	}
 	t.mu.Unlock()
 	t.Persist()
+	if (state == tache.StateFailed || state == tache.StateCanceled) && t.open115Batch != nil && t.TempDir != t.DstDirPath {
+		t.open115Batch.resumeTransfer()
+	}
 }
 
 func (t *DownloadTask) GetState() tache.State {
@@ -124,6 +127,9 @@ func (t *DownloadTask) Cancel() {
 	batch := t.open115Batch
 	t.mu.RUnlock()
 	if batch != nil {
+		if t.TempDir != t.DstDirPath {
+			defer batch.resumeTransfer()
+		}
 		batch.dispatchMu.Lock()
 		defer batch.dispatchMu.Unlock()
 	}

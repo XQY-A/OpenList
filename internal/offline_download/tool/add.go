@@ -7,6 +7,7 @@ import (
 	stdpath "path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	_115 "github.com/OpenListTeam/OpenList/v4/drivers/115"
 	_115_open "github.com/OpenListTeam/OpenList/v4/drivers/115_open"
@@ -48,7 +49,7 @@ type AddURLArgs struct {
 
 func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, error) {
 	created, err := NewDownloadTask(ctx, args)
-	if err != nil {
+	if err != nil || created == nil {
 		return nil, err
 	}
 	if err := PersistDownloadTask(created); err != nil {
@@ -59,33 +60,60 @@ func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, erro
 }
 
 func NewDownloadTask(ctx context.Context, args *AddURLArgs) (*DownloadTask, error) {
-	// check storage
-	storage, dstDirActualPath, err := op.GetStorageAndActualPath(args.DstDirPath)
+	storage, actual, err := downloadDestination(ctx, args.DstDirPath)
 	if err != nil {
-		return nil, errors.WithMessage(err, "failed get storage")
+		return nil, err
+	}
+	return newDownloadTask(ctx, args, storage, actual)
+}
+
+func PrepareOpen115Downloads(ctx context.Context, destination string, policy DeletePolicy) func(string) (*DownloadTask, error) {
+	resolve := sync.OnceValues(func() (driver.Driver, error) {
+		storage, _, err := downloadDestination(ctx, destination)
+		return storage, err
+	})
+	return func(uri string) (*DownloadTask, error) {
+		storage, err := resolve()
+		if err != nil {
+			return nil, err
+		}
+		args := &AddURLArgs{URL: uri, DstDirPath: destination, Tool: Open115Name, DeletePolicy: policy}
+		return newDownloadTask(ctx, args, storage, "")
+	}
+}
+
+func downloadDestination(ctx context.Context, destination string) (driver.Driver, string, error) {
+	// check storage
+	storage, dstDirActualPath, err := op.GetStorageAndActualPath(destination)
+	if err != nil {
+		return nil, "", errors.WithMessage(err, "failed get storage")
 	}
 	// check is it could upload
 	if storage.Config().NoUpload {
-		return nil, errors.WithStack(errs.UploadNotSupported)
+		return nil, "", errors.WithStack(errs.UploadNotSupported)
 	}
 	// check path is valid
 	obj, err := op.Get(ctx, storage, dstDirActualPath)
 	if err != nil {
 		if !errs.IsObjectNotFound(err) {
-			return nil, errors.WithMessage(err, "failed get object")
+			return nil, "", errors.WithMessage(err, "failed get object")
 		}
 	} else {
 		if !obj.IsDir() {
 			// can't add to a file
-			return nil, errors.WithStack(errs.NotFolder)
+			return nil, "", errors.WithStack(errs.NotFolder)
 		}
 	}
+	return storage, dstDirActualPath, nil
+}
+
+func newDownloadTask(ctx context.Context, args *AddURLArgs, storage driver.Driver, dstDirActualPath string) (*DownloadTask, error) {
 	// try putting url
 	if args.Tool == "SimpleHttp" && !isEd2kURL(args.URL) {
 		if isSimpleHttpSchemeUnsupported(args.URL) {
 			return nil, fmt.Errorf("SimpleHttp tool does not support this URL scheme, please use aria2 or other tools for magnet/ed2k links")
 		}
-		err = tryPutUrl(ctx, args.DstDirPath, args.URL)
+		err := tryPutUrl(ctx, args.DstDirPath, args.URL)
 		if err == nil || !errors.Is(err, errs.NotImplement) {
 			return nil, err
 		}

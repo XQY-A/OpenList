@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/offline_download/tool"
 	"github.com/OpenListTeam/OpenList/v4/internal/task"
@@ -31,6 +32,55 @@ func assert115TaskInfo(t *testing.T, fields map[string]json.RawMessage, submissi
 			t.Errorf("internal field %q leaked into task info", key)
 		}
 	}
+}
+
+func Test115TaskUnsentInfoAndLists(t *testing.T) {
+	activate115TestDB(t)
+	owner := new115TaskUser(t)
+	_, ids := restore115TaskFixtures(t, task115Fixture{owner, tache.StateFailed, tool.SubmissionNotSent}, task115Fixture{owner, tache.StateFailed, tool.SubmissionUnknown})
+	for index, id := range ids {
+		if err := db.GetDb().Model(&model.OfflineDownload115Task{}).Where("task_id = ?", id).Updates(map[string]any{
+			"batch_id": ids[0], "batch_index": index, "batch_size": len(ids),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := tool.NewDownloadTaskManager(0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := task115Router(&observed115TaskManager{Manager: manager})
+	check := func(route, state string) {
+		t.Helper()
+		info := request115Task(t, router, owner, http.MethodPost, "/info?tid="+ids[0], "")
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(info.Data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		assert115TaskInfo(t, fields, state, "")
+		response := request115Task(t, router, owner, http.MethodGet, route, "")
+		var list []map[string]json.RawMessage
+		if err := json.Unmarshal(response.Data, &list); err != nil {
+			t.Fatal(err)
+		}
+		seen := 0
+		for _, item := range list {
+			if string(item["id"]) == `"`+ids[0]+`"` {
+				assert115TaskInfo(t, item, state, "")
+				seen++
+			} else {
+				assert115TaskInfo(t, item, tool.SubmissionUnknown, "")
+			}
+		}
+		if seen != 1 {
+			t.Fatalf("%s missing unique tail", route)
+		}
+	}
+	check("/done", tool.SubmissionFailed)
+	if response := request115Task(t, router, owner, http.MethodPost, "/retry?tid="+ids[0], ""); response.Code != 200 {
+		t.Fatal(response.Message)
+	}
+	check("/undone", tool.SubmissionPending)
 }
 
 func Test115TaskMetadataInfoAndLists(t *testing.T) {

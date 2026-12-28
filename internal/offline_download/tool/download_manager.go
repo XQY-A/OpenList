@@ -181,6 +181,7 @@ func restore115Download(record model.OfflineDownload115Task) (*DownloadTask, err
 		Url: snapshot.URL, DstDirPath: snapshot.DstDirPath, TempDir: snapshot.TempDir,
 		DeletePolicy: snapshot.DeletePolicy, Toolname: Open115Name,
 		Status: snapshot.Status, GID: record.InfoHash, open115: &record, cloudName: snapshot.CloudName, cloudAddTime: snapshot.CloudAddTime,
+		cloudFileID:    snapshot.CloudFileID,
 		open115BatchID: record.BatchID, open115BatchIndex: record.BatchIndex, open115BatchSize: record.BatchSize,
 		deleteSourceFile: snapshot.DeleteSourceFile, sourceFileDeleteState: snapshot.SourceFileDeleteState,
 	}
@@ -212,7 +213,7 @@ func restore115Download(record model.OfflineDownload115Task) (*DownloadTask, err
 		}
 	} else {
 		switch record.SubmissionState {
-		case SubmissionPending, SubmissionFailed, SubmissionUnknown, SubmissionLegacy:
+		case SubmissionPending, SubmissionFailed, SubmissionUnknown, SubmissionLegacy, SubmissionNotSent:
 		case SubmissionSubmitting, SubmissionAccepted:
 			record.SubmissionState = SubmissionUnknown
 		default:
@@ -231,6 +232,8 @@ func restore115Download(record model.OfflineDownload115Task) (*DownloadTask, err
 	if !isDownloadTerminal(download.Base.GetState()) {
 		var reason string
 		switch {
+		case record.SubmissionState == SubmissionNotSent:
+			reason = "115 Open batch item was not sent; retry to submit it"
 		case record.SubmissionState == SubmissionUnknown:
 			reason = "115 Open submission result is unknown; verify the cloud task before creating a new download"
 		case record.SubmissionState == SubmissionLegacy:

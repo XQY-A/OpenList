@@ -18,6 +18,7 @@ import (
 
 const (
 	SubmissionPending             = "pending"
+	SubmissionNotSent             = "not_sent"
 	SubmissionSubmitting          = "submitting"
 	SubmissionAccepted            = "accepted"
 	SubmissionFailed              = "failed"
@@ -36,6 +37,7 @@ type download115Snapshot struct {
 	BatchIndex            int          `json:"batch_index,omitempty"`
 	BatchSize             int          `json:"batch_size,omitempty"`
 	CloudName             string       `json:"cloud_name,omitempty"`
+	CloudFileID           string       `json:"cloud_file_id,omitempty"`
 	CloudAddTime          int64        `json:"cloud_add_time,omitempty"`
 	DeleteSourceFile      bool         `json:"delete_source_file,omitempty"`
 	SourceFileDeleteState string       `json:"source_file_delete_state,omitempty"`
@@ -83,6 +85,7 @@ func (t *DownloadTask) snapshot115Locked() download115Snapshot {
 	snapshot := download115Snapshot{
 		BatchID: t.open115BatchID, BatchIndex: t.open115BatchIndex, BatchSize: t.open115BatchSize,
 		URL: t.Url, CloudName: t.cloudName, CloudAddTime: t.cloudAddTime, DstDirPath: t.DstDirPath, TempDir: t.TempDir,
+		CloudFileID:      t.cloudFileID,
 		DeleteSourceFile: t.deleteSourceFile, SourceFileDeleteState: t.sourceFileDeleteState,
 		DeletePolicy: t.DeletePolicy, APIURL: t.ApiUrl,
 		State: t.Base.GetState(), Status: t.Status,
@@ -222,6 +225,9 @@ func (t *DownloadTask) run115AllowedLocked() error {
 	if t.open115.CloudDeleteState != "none" {
 		return fmt.Errorf("%w: 115 Open task is being deleted", ErrTaskConflict)
 	}
+	if t.open115.SubmissionState == SubmissionNotSent && (t.open115Batch == nil || t.open115BatchID == "" || t.open115.StorageID == 0 || t.open115.AccountID == "" || t.open115.InfoHash != "") {
+		return fmt.Errorf("%w: missing or inconsistent unsent batch binding", ErrTaskConflict)
+	}
 	if t.open115.SubmissionState == SubmissionUnknown || t.open115.SubmissionState == SubmissionSubmitting {
 		return fmt.Errorf("%w: 115 Open submission result is unknown; verify the cloud task before creating a new download", ErrTaskConflict)
 	}
@@ -232,7 +238,7 @@ func (t *DownloadTask) run115AllowedLocked() error {
 }
 
 func (t *DownloadTask) retry115AllowedLocked() error {
-	if t.open115BatchID != "" && (t.open115.SubmissionState != SubmissionAccepted || t.open115.InfoHash == "") {
+	if t.open115BatchID != "" && t.open115 != nil && t.open115.SubmissionState != SubmissionNotSent && (t.open115.SubmissionState != SubmissionAccepted || t.open115.InfoHash == "") {
 		return fmt.Errorf("%w: 115 Open batch items cannot be retried individually", ErrTaskConflict)
 	}
 	if err := t.run115AllowedLocked(); err != nil {
@@ -300,14 +306,16 @@ func (t *DownloadTask) RetryWith(enqueue func(*DownloadTask)) error {
 	next := &DownloadTask{
 		TaskExtension: task.TaskExtension{
 			Base:    tache.Base{ID: t.ID, State: tache.StatePending, MaxRetry: t.MaxRetry},
-			Creator: t.Creator, ApiUrl: t.ApiUrl,
+			Creator: t.Creator, ApiUrl: t.ApiUrl, TotalBytes: t.TotalBytes,
 		},
 		Url: t.Url, DstDirPath: t.DstDirPath, TempDir: t.TempDir,
 		DeletePolicy: t.DeletePolicy, Toolname: t.Toolname, tool: t.tool,
 		open115BatchID: t.open115BatchID, open115BatchIndex: t.open115BatchIndex, open115BatchSize: t.open115BatchSize,
 		open115Batch: t.open115Batch,
+		retryNotSent: record.SubmissionState == SubmissionNotSent,
 		GID:          record.InfoHash, open115: &record, open115Store: t.open115Store,
 		operationMu: t.operationMu, cloudName: t.cloudName, cloudAddTime: t.cloudAddTime,
+		cloudFileID: t.cloudFileID,
 	}
 	t.mu.RUnlock()
 	if err := next.save115(); err != nil {
@@ -425,6 +433,27 @@ func (t *DownloadTask) mark115BatchCloudComplete() error {
 }
 
 func (t *DownloadTask) run115() error {
+	batch := t.open115Batch
+	retry, _ := t.GetRetry()
+	retryNotSent := t.Open115SubmissionState() == SubmissionNotSent && (t.retryNotSent || retry > 0)
+	if batch != nil && !retryNotSent {
+		if batch.ready != nil {
+			select {
+			case <-batch.ready:
+				if batch.enqueueErr != nil {
+					return batch.enqueueErr
+				}
+			case <-t.CtxDone():
+				return t.Ctx().Err()
+			}
+		}
+		state := t.Open115SubmissionState()
+		if state == SubmissionPending || state == SubmissionSubmitting || state == SubmissionNotSent || (batch.ready != nil && state == SubmissionAccepted) {
+			if err := batch.submit(t); err != nil && state != SubmissionAccepted {
+				return err
+			}
+		}
+	}
 	client, err := t.durable115Tool()
 	if err != nil {
 		return err
@@ -442,60 +471,73 @@ func (t *DownloadTask) run115() error {
 	}
 	reference := t.Open115Reference()
 	if reference.InfoHash == "" {
-		if t.open115Batch != nil {
-			if err := t.open115Batch.submit(t); err != nil {
-				return err
-			}
-			reference = t.Open115Reference()
-		} else {
-			ctx, cancel := context.WithTimeout(t.Ctx(), open115Timeout)
-			prepared, prepareErr := client.Prepare(ctx, t.TempDir)
-			cancel()
-			if prepareErr != nil {
-				_ = t.set115Submission(SubmissionFailed, "", Open115Reference{})
-				return prepareErr
-			}
-			if prepared == nil || prepared.Reference.StorageID == 0 || prepared.Reference.AccountID == "" || prepared.Submit == nil {
-				_ = t.set115Submission(SubmissionFailed, "", Open115Reference{})
-				return errors.New("115 Open preparation returned an incomplete storage binding")
-			}
-			unlock := lock115Account(prepared.Reference.AccountID)
-			err = t.set115Submission(SubmissionSubmitting, "", prepared.Reference)
-			if err != nil {
-				// No cloud request was sent. A local retry may attempt the write
-				// again; a crash with a submitting row remains conservative.
-				t.mu.Lock()
-				if t.open115 != nil {
-					t.open115.SubmissionState = SubmissionFailed
-				}
-				t.mu.Unlock()
-				unlock()
-				return err
-			}
-			ctx, cancel = context.WithTimeout(t.Ctx(), open115Timeout)
-			hash, submitErr := prepared.Submit(ctx, t.Url)
-			cancel()
-			if hash != "" {
-				err = t.set115Submission(SubmissionAccepted, hash, prepared.Reference)
-				unlock()
-				if err != nil {
-					return fmt.Errorf("115 accepted the download, but its receipt could not be saved: %w", err)
-				}
-			} else {
-				state := SubmissionUnknown
-				var rejected *SubmissionRejectedError
-				if errors.As(submitErr, &rejected) {
-					state = SubmissionFailed
-				}
-				if submitErr == nil {
-					submitErr = errors.New("115 returned an empty download receipt")
-				}
-				saveErr := t.set115Submission(state, "", prepared.Reference)
-				unlock()
-				return errors.Join(submitErr, saveErr)
-			}
-			reference = t.Open115Reference()
+		if t.open115BatchID != "" && !retryNotSent {
+			return fmt.Errorf("%w: missing batch receipt", ErrTaskConflict)
 		}
+		if retryNotSent {
+			if err := client.ValidateReference(reference); err != nil {
+				return err
+			}
+		}
+		ctx, cancel := context.WithTimeout(t.Ctx(), open115Timeout)
+		prepared, prepareErr := client.Prepare(ctx, t.TempDir)
+		cancel()
+		if prepareErr != nil {
+			if !retryNotSent {
+				_ = t.set115Submission(SubmissionFailed, "", Open115Reference{})
+			}
+			return prepareErr
+		}
+		if retryNotSent && (prepared == nil || prepared.Reference.AccountID != reference.AccountID || prepared.Reference.StorageID != reference.StorageID) {
+			return fmt.Errorf("%w: 115 Open batch storage binding changed", ErrTaskConflict)
+		}
+		if prepared == nil || prepared.Reference.StorageID == 0 || prepared.Reference.AccountID == "" || prepared.Submit == nil {
+			_ = t.set115Submission(SubmissionFailed, "", Open115Reference{})
+			return errors.New("115 Open preparation returned an incomplete storage binding")
+		}
+		unlock := lock115Account(prepared.Reference.AccountID)
+		err = t.set115Submission(SubmissionSubmitting, "", prepared.Reference)
+		if err != nil {
+			// No cloud request was sent. A local retry may attempt the write
+			// again; a crash with a submitting row remains conservative.
+			t.mu.Lock()
+			if t.open115 != nil {
+				t.open115.SubmissionState = SubmissionFailed
+				if retryNotSent {
+					t.open115.SubmissionState = SubmissionNotSent
+				}
+			}
+			t.mu.Unlock()
+			unlock()
+			return err
+		}
+		ctx, cancel = context.WithTimeout(t.Ctx(), open115Timeout)
+		hash, submitErr := prepared.Submit(ctx, t.Url)
+		cancel()
+		if retryNotSent && hash != "" && batch.hasReceipt(hash) {
+			hash = ""
+			submitErr = errors.New("115 Open returned a duplicate batch task hash on retry")
+		}
+		if hash != "" {
+			err = t.set115Submission(SubmissionAccepted, hash, prepared.Reference)
+			unlock()
+			if err != nil {
+				return fmt.Errorf("115 accepted the download, but its receipt could not be saved: %w", err)
+			}
+		} else {
+			state := SubmissionUnknown
+			var rejected *SubmissionRejectedError
+			if errors.As(submitErr, &rejected) {
+				state = SubmissionFailed
+			}
+			if submitErr == nil {
+				submitErr = errors.New("115 returned an empty download receipt")
+			}
+			saveErr := t.set115Submission(state, "", prepared.Reference)
+			unlock()
+			return errors.Join(submitErr, saveErr)
+		}
+		reference = t.Open115Reference()
 	}
 	if reference.StorageID == 0 || reference.AccountID == "" {
 		return errors.New("115 Open task has no reliable storage and account binding")
@@ -511,25 +553,8 @@ func (t *DownloadTask) run115() error {
 			if skipCloudDelete {
 				return t.Ctx().Err()
 			}
-			// Cancellation retains the original record-only behavior. This
-			// independent context is bounded because the task's is canceled.
 			ctx, cancel := context.WithTimeout(context.Background(), open115Timeout)
-			unlock := lock115Account(reference.AccountID)
-			t.mu.RLock()
-			skipCloudDelete = t.canceledForCloudDelete || t.cloudDeleteStateLocked() != CloudDeleteNone || (t.open115 != nil && t.open115.DeletedAt != nil)
-			t.mu.RUnlock()
-			if skipCloudDelete {
-				unlock()
-				cancel()
-				return t.Ctx().Err()
-			}
-			err := client.Delete(ctx, reference, false)
-			if err == nil {
-				// The cancel path already deleted the 115 cloud record; persist
-				// it so later local task cleanup does not send another delete.
-				_ = t.setCloudDeleteState(CloudDeleteDeleted, false, SourceFileDeleteNone)
-			}
-			unlock()
+			_, err := t.deleteCloudRecord(ctx, false, true)
 			cancel()
 			return errors.Join(t.Ctx().Err(), err)
 		}
@@ -538,6 +563,9 @@ func (t *DownloadTask) run115() error {
 		status, err := client.Lookup(ctx, reference)
 		unlock()
 		cancel()
+		if t.Ctx().Err() != nil {
+			continue
+		}
 		if err != nil {
 			statusFailures++
 			if statusFailures > 5 {
@@ -554,6 +582,9 @@ func (t *DownloadTask) run115() error {
 			if name := strings.TrimSpace(status.Name); name != "" {
 				t.cloudName = name
 			}
+			if status.FileID != "" && status.FileID != "0" {
+				t.cloudFileID = status.FileID
+			}
 			if status.AddTime > 0 {
 				t.cloudAddTime = status.AddTime
 			}
@@ -565,8 +596,8 @@ func (t *DownloadTask) run115() error {
 				return status.Err
 			}
 			if status.Completed {
-				if err := t.Ctx().Err(); err != nil {
-					return err
+				if t.Ctx().Err() != nil {
+					continue
 				}
 				return t.Transfer()
 			}

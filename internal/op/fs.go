@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	stdpath "path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,11 +51,14 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 	}
 
 	flightKey := key
+	if args.Refresh {
+		flightKey += "\x00refresh"
+	}
 	if base, ok := ctx.Value(conf.ThumbnailBaseURLKey).(*url.URL); ok && storage.Config().NoCache {
 		flightKey += ":" + strconv.Quote(base.String())
 	}
 	objs, err, _ := listG.Do(flightKey, func() ([]model.Obj, error) {
-		dir, err := GetUnwrap(ctx, storage, path)
+		dir, err := moveDirectory(ctx, storage, path)
 		if err != nil {
 			return nil, errors.WithMessage(err, "failed get dir")
 		}
@@ -404,7 +408,7 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		return errors.WithStack(errs.PermissionDenied)
 	}
 	srcObj := model.UnwrapObjName(srcRawObj)
-	dstDir, err := GetUnwrap(ctx, storage, dstDirPath)
+	dstDir, err := moveDirectory(ctx, storage, dstDirPath)
 	if err != nil {
 		return errors.WithMessage(err, "failed to get dst dir")
 	}
@@ -430,19 +434,12 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func recordMoveSuccess(ctx context.Context, storage driver.Driver, srcDirPath, dstDirPath string, srcRawObj, srcObj, newObj model.Obj) {
-	srcKey := Key(storage, srcDirPath)
 	dstKey := Key(storage, dstDirPath)
+	Cache.removeDirectoryObject(storage, srcDirPath, srcRawObj)
 	if !srcRawObj.IsDir() {
-		Cache.linkCache.DeleteKey(stdpath.Join(srcKey, srcRawObj.GetName()))
 		Cache.linkCache.DeleteKey(stdpath.Join(dstKey, srcRawObj.GetName()))
 	}
 	if !storage.Config().NoCache {
-		if cache, exist := Cache.dirCache.Get(srcKey); exist {
-			if srcRawObj.IsDir() {
-				Cache.deleteDirectoryTree(stdpath.Join(srcKey, srcRawObj.GetName()))
-			}
-			cache.RemoveObject(srcRawObj.GetName())
-		}
 		if cache, exist := Cache.dirCache.Get(dstKey); exist {
 			if newObj == nil {
 				newObj = &model.ObjWrapMask{Obj: srcRawObj, Mask: model.Temp}
@@ -463,6 +460,132 @@ func recordMoveSuccess(ctx context.Context, storage driver.Driver, srcDirPath, d
 	}
 }
 
+type moveDestinationKey struct{}
+
+type moveDestination struct {
+	storage driver.Driver
+	path    string
+	dir     model.Obj
+}
+
+func moveDirectory(ctx context.Context, storage driver.Driver, path string) (model.Obj, error) {
+	if destination, ok := ctx.Value(moveDestinationKey{}).(moveDestination); ok && destination.path == path {
+		if destination.storage.GetStorage() != storage.GetStorage() {
+			return nil, errors.New("move destination storage changed")
+		}
+		return destination.dir, nil
+	}
+	return GetUnwrap(ctx, storage, path)
+}
+
+func PrepareMoveDestination(ctx context.Context, directory string) (context.Context, map[string]bool, error) {
+	candidates := getStoragesByPath(directory)
+	if len(candidates) == 0 || candidates[0].Config().Name != "115 Open" {
+		return ctx, nil, nil
+	}
+	storage, actual, err := GetStorageAndActualPath(directory)
+	if err != nil {
+		return ctx, nil, err
+	}
+	dir, err := GetUnwrap(ctx, storage, actual)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if model.ObjHasMask(dir, model.NoWrite) {
+		return ctx, nil, errs.PermissionDenied
+	}
+	ctx = context.WithValue(ctx, moveDestinationKey{}, moveDestination{storage, actual, dir})
+	entries, err := freshBatchDirectory(ctx, storage, actual)
+	if err != nil {
+		return ctx, nil, err
+	}
+	names := make(map[string]bool, len(entries))
+	for name := range entries {
+		names[name] = true
+	}
+	return ctx, names, nil
+}
+
+func HasVirtualBatchSource(directory string, names []string) bool {
+	storages := getStoragesByPath(directory)
+	if len(storages) == 0 || storages[0].Config().Name != "115 Open" {
+		return false
+	}
+	for _, virtual := range GetStorageVirtualFilesByPath(directory) {
+		if slices.Contains(names, virtual.GetName()) {
+			return true
+		}
+	}
+	return false
+}
+
+func batchSourceLookup(ctx context.Context, storage driver.Driver) func(string) (model.Obj, error) {
+	if storage.Config().Name != "115 Open" {
+		return func(name string) (model.Obj, error) { return Get(ctx, storage, name, true) }
+	}
+	type directory struct {
+		entries map[string]model.Obj
+		err     error
+	}
+	directories := make(map[string]directory)
+	return func(name string) (model.Obj, error) {
+		parent := stdpath.Dir(name)
+		listing, loaded := directories[parent]
+		if !loaded {
+			listing.entries, listing.err = freshBatchDirectory(ctx, storage, parent)
+			directories[parent] = listing
+		}
+		if listing.err != nil {
+			return nil, listing.err
+		}
+		obj := listing.entries[stdpath.Base(name)]
+		if obj == nil {
+			return nil, errs.ObjectNotFound
+		}
+		return obj, nil
+	}
+}
+
+func freshBatchDirectory(ctx context.Context, storage driver.Driver, parent string) (map[string]model.Obj, error) {
+	files, err := List(ctx, storage, parent, model.ListArgs{Refresh: true, SkipHook: true})
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]model.Obj, len(files))
+	ids := make(map[string]bool, len(files))
+	for _, obj := range files {
+		name, id := obj.GetName(), obj.GetID()
+		if name == "" || id == "" || entries[name] != nil || ids[id] || model.ObjHasMask(obj, model.Temp) {
+			return nil, errors.New("invalid or ambiguous 115 Open directory listing")
+		}
+		entries[name], ids[id] = obj, true
+	}
+	for _, virtual := range GetStorageVirtualFilesByPath(Key(storage, parent)) {
+		entries[virtual.GetName()] = virtual
+	}
+	return entries, nil
+}
+
+func batchValidationFailure(paths []string, results []error) []error {
+	var cause error
+	for _, err := range results {
+		if err != nil {
+			cause = err
+			break
+		}
+	}
+	for index, name := range paths {
+		if name == "" {
+			continue
+		}
+		if results[index] == nil {
+			results[index] = cause
+		}
+		results[index] = &errs.BatchNotSent{Err: results[index]}
+	}
+	return results
+}
+
 func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, dstDirPath string, skipHooks []bool) []error {
 	results := make([]error, len(srcPaths))
 	moveIndividually := func() []error {
@@ -477,6 +600,7 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 			}
 			individualResults[index] = Move(moveCtx, storage, srcPath, dstDirPath)
 			if individualResults[index] != nil {
+				individualResults[index] = &errs.BatchStopped{Err: individualResults[index]}
 				break
 			}
 		}
@@ -504,6 +628,7 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 	var dstDir model.Obj
 	var dstDirErr error
 	dstDirResolved := false
+	lookup := batchSourceLookup(ctx, storage)
 	for index, originalPath := range srcPaths {
 		if originalPath == "" {
 			continue
@@ -520,7 +645,7 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 			hasValidationError = true
 			continue
 		}
-		srcRawObj, err := Get(ctx, storage, srcPath, true)
+		srcRawObj, err := lookup(srcPath)
 		if err != nil {
 			results[index] = errors.WithMessage(err, "failed to get src object")
 			hasValidationError = true
@@ -532,7 +657,7 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 			continue
 		}
 		if !dstDirResolved {
-			dstDir, dstDirErr = GetUnwrap(ctx, storage, dstDirPath)
+			dstDir, dstDirErr = moveDirectory(ctx, storage, dstDirPath)
 			dstDirResolved = true
 		}
 		if dstDirErr != nil {
@@ -540,7 +665,7 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 			hasValidationError = true
 			continue
 		}
-		if model.ObjHasMask(dstDir, model.NoWrite) {
+		if !dstDir.IsDir() || model.ObjHasMask(dstDir, model.NoWrite) {
 			results[index] = errors.WithStack(errs.PermissionDenied)
 			hasValidationError = true
 			continue
@@ -561,6 +686,9 @@ func MoveBatch(ctx context.Context, storage driver.Driver, srcPaths []string, ds
 			srcObj:           srcObj,
 			shouldHandleHook: index >= len(skipHooks) || !skipHooks[index],
 		})
+	}
+	if hasValidationError && storage.Config().Name == "115 Open" {
+		return batchValidationFailure(srcPaths, results)
 	}
 	if len(preparedMoves) == 0 {
 		return results
@@ -642,15 +770,14 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	}
 
 	dirKey := Key(storage, stdpath.Dir(srcPath))
-	if !srcRawObj.IsDir() {
+	if srcRawObj.IsDir() {
+		Cache.deleteDirectoryTree(stdpath.Join(dirKey, oldName))
+	} else {
 		Cache.linkCache.DeleteKey(stdpath.Join(dirKey, oldName))
 		Cache.linkCache.DeleteKey(stdpath.Join(dirKey, dstName))
 	}
 	if !storage.Config().NoCache {
 		if cache, exist := Cache.dirCache.Get(dirKey); exist {
-			if srcRawObj.IsDir() {
-				Cache.deleteDirectoryTree(stdpath.Join(dirKey, oldName))
-			}
 			if newObj == nil {
 				newObj = &model.ObjWrapMask{Obj: &model.ObjWrapName{Name: dstName, Obj: srcObj}, Mask: model.Temp}
 			}
@@ -737,6 +864,10 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func Remove(ctx context.Context, storage driver.Driver, path string) error {
+	return RemoveIfSameID(ctx, storage, path, "")
+}
+
+func RemoveIfSameID(ctx context.Context, storage driver.Driver, path, expectedID string) error {
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
@@ -752,6 +883,9 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 			return nil
 		}
 		return errors.WithMessage(err, "failed to get object")
+	}
+	if expectedID != "" && (rawObj.GetID() != expectedID || rawObj.IsDir()) {
+		return errors.New("source object changed before removal")
 	}
 	if model.ObjHasMask(rawObj, model.NoRemove) {
 		return errors.WithStack(errs.PermissionDenied)
@@ -780,6 +914,7 @@ func RemoveBatch(ctx context.Context, storage driver.Driver, paths []string) []e
 			}
 			individualResults[index] = Remove(ctx, storage, path)
 			if individualResults[index] != nil {
+				individualResults[index] = &errs.BatchStopped{Err: individualResults[index]}
 				break
 			}
 		}
@@ -799,6 +934,8 @@ func RemoveBatch(ctx context.Context, storage driver.Driver, paths []string) []e
 	}
 	preparedRemoves := make([]preparedRemove, 0, len(paths))
 	hasValidationError := false
+	lookup := batchSourceLookup(ctx, storage)
+	var absent []int
 	for index, originalPath := range paths {
 		if originalPath == "" {
 			continue
@@ -809,11 +946,13 @@ func RemoveBatch(ctx context.Context, storage driver.Driver, paths []string) []e
 			hasValidationError = true
 			continue
 		}
-		rawObj, err := Get(ctx, storage, path, true)
+		rawObj, err := lookup(path)
 		if err != nil {
 			if !errs.IsObjectNotFound(err) {
 				results[index] = errors.WithMessage(err, "failed to get object")
 				hasValidationError = true
+			} else {
+				absent = append(absent, index)
 			}
 			continue
 		}
@@ -829,6 +968,9 @@ func RemoveBatch(ctx context.Context, storage driver.Driver, paths []string) []e
 			object: object,
 		})
 	}
+	if hasValidationError && storage.Config().Name == "115 Open" {
+		return batchValidationFailure(paths, results)
+	}
 	if len(preparedRemoves) == 0 {
 		return results
 	}
@@ -840,6 +982,11 @@ func RemoveBatch(ctx context.Context, storage driver.Driver, paths []string) []e
 		objects[index] = preparedRemove.object
 	}
 	removeErrors, err := batchRemover.RemoveBatch(ctx, objects)
+	if err != nil || len(removeErrors) != len(objects) || slices.ContainsFunc(removeErrors, func(err error) bool { return err != nil }) {
+		for _, index := range absent {
+			results[index] = &errs.BatchNotSent{Err: errs.ObjectNotFound}
+		}
+	}
 	if err != nil {
 		for _, preparedRemove := range preparedRemoves {
 			results[preparedRemove.index] = errors.WithStack(err)

@@ -33,6 +33,7 @@ type Open115Receipt struct {
 
 type Open115TaskStatus struct {
 	Status
+	FileID  string
 	State   int
 	Name    string
 	AddTime int64

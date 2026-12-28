@@ -1,6 +1,8 @@
 package cache
 
 import (
+	"maps"
+	"strings"
 	"sync"
 	"time"
 )
@@ -68,6 +70,19 @@ func (c *KeyedCache[T]) Delete(key string) {
 	defer c.mu.Unlock()
 
 	delete(c.entries, key)
+}
+
+func deletePathTree[T any](entries map[string]T, root string) {
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	maps.DeleteFunc(entries, func(key string, _ T) bool {
+		return key == root || strings.HasPrefix(key, prefix)
+	})
+}
+
+func (c *KeyedCache[T]) DeleteTree(root string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deletePathTree(c.entries, root)
 }
 
 func (c *KeyedCache[T]) Pop(key string) (T, bool) {

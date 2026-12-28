@@ -1,6 +1,7 @@
 package handles
 
 import (
+	"context"
 	"fmt"
 	stdpath "path"
 	"strings"
@@ -66,6 +67,74 @@ type MoveCopyReq struct {
 	FollowSeed   bool     `json:"follow_seed"`
 }
 
+type mutationResult struct {
+	Index  int    `json:"index"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
+}
+
+type mutationOutcome struct {
+	results []mutationResult
+	tasks   []task.TaskExtensionInfo
+	err     error
+	stopped bool
+}
+
+func newMutationOutcome(size int) *mutationOutcome {
+	outcome := &mutationOutcome{results: make([]mutationResult, size)}
+	for index := range outcome.results {
+		outcome.results[index] = mutationResult{Index: index, Status: "not_sent"}
+	}
+	return outcome
+}
+
+func (outcome *mutationOutcome) record(index int, created task.TaskExtensionInfo, err error) {
+	if outcome.stopped {
+		return
+	}
+	item := &outcome.results[index]
+	if created != nil {
+		outcome.tasks = append(outcome.tasks, created)
+		item.TaskID = created.GetID()
+	}
+	if err == nil {
+		item.Status = "success"
+		return
+	}
+	if outcome.err == nil {
+		outcome.err = err
+	}
+	var stopped *errs.BatchStopped
+	outcome.stopped = errors.As(err, &stopped)
+	item.Error = common.ErrorMessage(err)
+	item.Status = "unknown"
+	var status interface{ BatchStatus() string }
+	if errors.As(err, &status) {
+		item.Status = status.BatchStatus()
+	} else if errors.Is(err, errs.PermissionDenied) || errs.IsObjectNotFound(err) || errors.Is(err, errs.NotImplement) {
+		item.Status = "failed"
+	}
+}
+
+func (outcome *mutationOutcome) respondError(c *gin.Context) bool {
+	if outcome.err == nil {
+		return false
+	}
+	common.ErrorWithDataResp(c, outcome.err, 500, gin.H{
+		"tasks": getTaskInfos(outcome.tasks), "results": outcome.results,
+	})
+	return true
+}
+
+func existingDestination(ctx context.Context, name string) (model.Obj, error) {
+	obj, err := fs.Get(ctx, name, &fs.GetArgs{NoLog: true})
+	if err != nil && errs.IsObjectNotFound(err) {
+		return nil, nil
+	}
+	return obj, err
+}
+
 // FsMove performs batch move (individual item permission checks skipped for performance).
 func FsMove(c *gin.Context) {
 	var req MoveCopyReq
@@ -110,9 +179,15 @@ func FsMove(c *gin.Context) {
 		common.ErrorResp(c, errs.PermissionDenied, 403)
 		return
 	}
+	if op.HasVirtualBatchSource(srcDir, req.Names) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
 	if !strings.HasSuffix(srcDir, "/") {
 		srcDir += "/"
 	}
+	moveCtx := c.Request.Context()
+	var destinationNames map[string]bool
 	for i, name := range req.Names {
 		if err := checkRelativePath(name); err != nil {
 			common.ErrorResp(c, err, 403)
@@ -131,7 +206,23 @@ func FsMove(c *gin.Context) {
 				common.ErrorStrResp(c, fmt.Sprintf("invalid file name [%s]", name), 400)
 				return
 			}
-			if res, _ := fs.Get(c.Request.Context(), stdpath.Join(dstDir, base), &fs.GetArgs{NoLog: true}); res != nil {
+			if i == 0 && len(req.Names) > 1 {
+				moveCtx, destinationNames, err = op.PrepareMoveDestination(moveCtx, dstDir)
+				if err != nil {
+					common.ErrorResp(c, err, 500)
+					return
+				}
+			}
+			exists := destinationNames[base]
+			if destinationNames == nil {
+				obj, err := existingDestination(c.Request.Context(), stdpath.Join(dstDir, base))
+				if err != nil {
+					common.ErrorResp(c, err, 500)
+					return
+				}
+				exists = obj != nil
+			}
+			if exists {
 				if !req.SkipExisting {
 					common.ErrorStrResp(c, fmt.Sprintf("file [%s] exists", name), 403)
 					return
@@ -142,44 +233,40 @@ func FsMove(c *gin.Context) {
 		}
 	}
 
-	var addedTasks []task.TaskExtensionInfo
+	outcome := newMutationOutcome(len(req.Names))
 	if req.FollowSeed {
-		for i, path := range req.Names {
+		for index, path := range req.Names {
 			if path == "" {
 				continue
 			}
-			t, err := fs.Move(c.Request.Context(), path, dstDir, len(req.Names) > i+1)
-			if t != nil {
-				addedTasks = append(addedTasks, t)
-			}
+			created, err := fs.Move(moveCtx, path, dstDir, len(req.Names) > index+1)
+			outcome.record(index, created, err)
 			if err != nil {
-				common.ErrorResp(c, err, 500)
-				return
+				break
 			}
 			seedTasks, followErr := followSeedTransfer(c, "move", path, dstDir)
+			outcome.tasks = append(outcome.tasks, seedTasks...)
 			if followErr != nil {
-				common.ErrorResp(c, followErr, 500)
-				return
+				outcome.err = followErr
+				break
 			}
-			addedTasks = append(addedTasks, seedTasks...)
 		}
 	} else {
 		skipHooks := make([]bool, len(req.Names))
 		for index := range req.Names {
 			skipHooks[index] = len(req.Names) > index+1
 		}
-		results := fs.MoveBatch(c.Request.Context(), req.Names, dstDir, skipHooks)
-		for _, result := range results {
-			if result.Task != nil {
-				addedTasks = append(addedTasks, result.Task)
-			}
-			if result.Err != nil {
-				common.ErrorResp(c, result.Err, 500)
-				return
+		results := fs.MoveBatch(moveCtx, req.Names, dstDir, skipHooks)
+		for index, result := range results {
+			if req.Names[index] != "" {
+				outcome.record(index, result.Task, result.Err)
 			}
 		}
 	}
-
+	if outcome.respondError(c) {
+		return
+	}
+	addedTasks := outcome.tasks
 	// Return immediately with task information
 	if len(addedTasks) > 0 {
 		common.SuccessResp(c, gin.H{
@@ -259,7 +346,12 @@ func FsCopy(c *gin.Context) {
 				common.ErrorStrResp(c, fmt.Sprintf("invalid file name [%s]", name), 400)
 				return
 			}
-			if res, _ := fs.Get(c.Request.Context(), stdpath.Join(dstDir, base), &fs.GetArgs{NoLog: true}); res != nil {
+			res, err := existingDestination(c.Request.Context(), stdpath.Join(dstDir, base))
+			if err != nil {
+				common.ErrorResp(c, err, 500)
+				return
+			}
+			if res != nil {
 				if !req.SkipExisting && !req.Merge {
 					common.ErrorStrResp(c, fmt.Sprintf("file [%s] exists", name), 403)
 					return
@@ -353,7 +445,12 @@ func FsRename(c *gin.Context) {
 	if !req.Overwrite {
 		dstPath := stdpath.Join(stdpath.Dir(reqPath), req.Name)
 		if dstPath != reqPath {
-			if res, _ := fs.Get(c.Request.Context(), dstPath, &fs.GetArgs{NoLog: true}); res != nil {
+			res, err := existingDestination(c.Request.Context(), dstPath)
+			if err != nil {
+				common.ErrorResp(c, err, 500)
+				return
+			}
+			if res != nil {
 				common.ErrorStrResp(c, fmt.Sprintf("file [%s] exists", req.Name), 403)
 				return
 			}
@@ -415,6 +512,10 @@ func FsRemove(c *gin.Context) {
 		common.ErrorResp(c, errs.PermissionDenied, 403)
 		return
 	}
+	if op.HasVirtualBatchSource(reqPath, req.Names) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
 	if !strings.HasSuffix(reqPath, "/") {
 		reqPath += "/"
 	}
@@ -430,30 +531,34 @@ func FsRemove(c *gin.Context) {
 		}
 		req.Names[i] = fullPath
 	}
+	outcome := newMutationOutcome(len(req.Names))
 	if req.FollowSeed {
-		for _, path := range req.Names {
+		for index, path := range req.Names {
 			if path == "" {
 				continue
 			}
 			source, _ := fs.Get(c.Request.Context(), path, &fs.GetArgs{NoLog: true})
-			if err := fs.Remove(c.Request.Context(), path); err != nil {
-				common.ErrorResp(c, err, 500)
-				return
+			err := fs.Remove(c.Request.Context(), path)
+			outcome.record(index, nil, err)
+			if err != nil {
+				break
 			}
 			if source != nil && !source.IsDir() {
 				if err := followSeedRemove(c, path); err != nil {
-					common.ErrorResp(c, err, 500)
-					return
+					outcome.err = err
+					break
 				}
 			}
 		}
 	} else {
-		for _, err := range fs.RemoveBatch(c.Request.Context(), req.Names) {
-			if err != nil {
-				common.ErrorResp(c, err, 500)
-				return
+		for index, err := range fs.RemoveBatch(c.Request.Context(), req.Names) {
+			if req.Names[index] != "" {
+				outcome.record(index, nil, err)
 			}
 		}
+	}
+	if outcome.respondError(c) {
+		return
 	}
 	//fs.ClearCache(req.Dir)
 	common.SuccessResp(c)

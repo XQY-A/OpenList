@@ -2,6 +2,7 @@ package _115_open
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,9 +10,125 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/OpenListTeam/115-sdk-go"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"golang.org/x/time/rate"
 )
+
+func Test115PathLookupErrors(t *testing.T) {
+	for _, fixture := range []struct {
+		name, response string
+		missing        bool
+	}{
+		{"limited", `{"state":false,"code":429001,"message":"slow down"}`, false},
+		{"missing", `{"state":false,"code":430004,"message":"missing"}`, true},
+		{"empty", `{"state":true,"data":[]}`, true},
+		{"malformed", `{"state":true,"data":{}}`, false},
+		{"network", "", false},
+		{"found", `{"state":true,"data":{"file_id":"42","file_name":"episode","file_category":"1","utime":"1700000000"}}`, false},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			writes := 0
+			storage := newOfflineTestDriver(func(writer http.ResponseWriter, request *http.Request) {
+				switch {
+				case request.Method == http.MethodGet:
+					_, _ = io.WriteString(writer, `{"state":true,"count":0,"data":[]}`)
+				case request.FormValue("path") != "":
+					_, _ = io.WriteString(writer, fixture.response)
+				default:
+					writes++
+					_, _ = io.WriteString(writer, `{"state":true,"data":[]}`)
+				}
+			})
+			storage.parentPath = "/"
+			storage.PageSize = 100
+			if fixture.name == "network" {
+				storage.client.SetHttpClient(&http.Client{Transport: offlineTestTransport(func(*http.Request) (*http.Response, error) {
+					return nil, context.DeadlineExceeded
+				})})
+			}
+			_, err := storage.Get(context.Background(), "/episode")
+			if errs.IsObjectNotFound(err) != fixture.missing {
+				t.Errorf("missing=%v err=%v", fixture.missing, err)
+			}
+			var refusal *sdk.Error
+			if fixture.name == "limited" && (!errors.As(err, &refusal) || refusal.Code != 429001) {
+				t.Errorf("lost SDK rejection: %v", err)
+			}
+			err = op.Remove(context.Background(), storage, "/episode")
+			if fixture.name == "found" {
+				if err != nil || writes != 1 {
+					t.Fatalf("normal removal err=%v writes=%d", err, writes)
+				}
+			} else if (err == nil) != fixture.missing || writes != 0 {
+				t.Fatalf("removal err=%v writes=%d", err, writes)
+			}
+		})
+	}
+}
+
+func Test115ListRejectsIncompletePages(t *testing.T) {
+	calls := 0
+	storage := newOfflineTestDriver(func(writer http.ResponseWriter, request *http.Request) {
+		calls++
+		if calls == 1 {
+			_, _ = io.WriteString(writer, `{"state":true,"count":2,"data":[{"fid":"1","fn":"one","fc":"1"}]}`)
+		} else {
+			if request.URL.Query().Get("offset") != "1" {
+				t.Error("skipped an unlisted file")
+			}
+			_, _ = io.WriteString(writer, `{"state":true,"count":2,"offset":1,"data":[{"fid":"1","fn":"one","fc":"1"}]}`)
+		}
+	})
+	storage.PageSize = 100
+	if _, err := storage.List(context.Background(), &Obj{Fid: "0"}, model.ListArgs{Refresh: true}); err == nil {
+		t.Fatal("duplicate page treated as complete")
+	}
+}
+
+func Test115MutationChunkOutcome(t *testing.T) {
+	for _, operation := range []string{"move", "remove"} {
+		for _, refused := range []bool{true, false} {
+			calls := 0
+			storage := newOfflineTestDriver(func(writer http.ResponseWriter, request *http.Request) {
+				calls++
+				if calls == 1 {
+					_, _ = io.WriteString(writer, `{"state":true,"data":[]}`)
+				} else if refused {
+					_, _ = io.WriteString(writer, `{"state":false,"code":9901,"message":"rejected"}`)
+				} else {
+					_, _ = io.WriteString(writer, "{")
+				}
+			})
+			objects := make([]model.Obj, 201)
+			for index := range objects {
+				objects[index] = &Obj{Fid: fmt.Sprint(index + 1), Pid: "parent"}
+			}
+			var results []error
+			var err error
+			if operation == "move" {
+				results, err = storage.MoveBatch(context.Background(), objects, &Obj{Fid: "dst"})
+			} else {
+				results, err = storage.RemoveBatch(context.Background(), objects)
+			}
+			if err != nil || calls != 2 || len(results) != 201 || results[99] != nil {
+				t.Fatalf("%s err=%v calls=%d len=%d", operation, err, calls, len(results))
+			}
+			status := "unknown"
+			if refused {
+				status = "failed"
+			}
+			for index, want := range map[int]string{100: status, 199: status, 200: "not_sent"} {
+				var outcome interface{ BatchStatus() string }
+				if !errors.As(results[index], &outcome) || outcome.BatchStatus() != want {
+					t.Errorf("%s index=%d err=%v want=%s", operation, index, results[index], want)
+				}
+			}
+		}
+	}
+}
 
 type open115BatchRoundTripper func(*http.Request) (*http.Response, error)
 

@@ -151,6 +151,8 @@ func (d *Open115) List(ctx context.Context, dir model.Obj, args model.ListArgs) 
 	var res []model.Obj
 	pageSize := int64(d.PageSize)
 	offset := int64(0)
+	total := int64(-1)
+	seen := make(map[string]bool)
 	for {
 		if err := d.WaitLimit(ctx); err != nil {
 			return nil, err
@@ -167,14 +169,24 @@ func (d *Open115) List(ctx context.Context, dir model.Obj, args model.ListArgs) 
 		if err != nil {
 			return nil, err
 		}
-		res = append(res, utils.MustSliceConvert(resp.Data, func(src sdk.GetFilesResp_File) model.Obj {
-			obj := Obj(src)
-			return &obj
-		})...)
-		if len(res) >= int(resp.Count) {
+		if total < 0 {
+			total = resp.Count
+		}
+		if resp.Data == nil || resp.Count != total || resp.Offset != offset || offset+int64(len(resp.Data)) > total || (len(resp.Data) == 0 && offset < total) {
+			return nil, errors.New("115 Open returned an incomplete directory listing")
+		}
+		for _, file := range resp.Data {
+			if file.Fid == "" || file.Fn == "" || seen[file.Fid] || (file.Pid != "" && file.Pid != dir.GetID()) {
+				return nil, errors.New("115 Open returned an invalid or repeated directory entry")
+			}
+			seen[file.Fid] = true
+			obj := Obj(file)
+			res = append(res, &obj)
+		}
+		offset += int64(len(resp.Data))
+		if offset == total {
 			break
 		}
-		offset += pageSize
 	}
 	return res, nil
 }
@@ -222,17 +234,10 @@ func (d *Open115) Get(ctx context.Context, path string) (model.Obj, error) {
 		if errors.Is(err, sdk.ErrObjectNotFound) {
 			return d.getFromParent(ctx, path, "")
 		}
-		// API-level error response (State=false), treat as not found
-		// since this is a path-lookup that can't resolve the target
-		var apiErr *sdk.Error
-		if errors.As(err, &apiErr) {
-			return nil, errs.ObjectNotFound
-		}
 		return nil, err
 	}
-	// Handle null/empty response (e.g., API returns null data for non-existent path)
-	if resp.FileID == "" {
-		return nil, errs.ObjectNotFound
+	if resp == nil || resp.FileID == "" {
+		return nil, errors.New("115 Open returned an incomplete path lookup")
 	}
 	obj := &Obj{
 		Fid:  resp.FileID,
@@ -255,7 +260,7 @@ func (d *Open115) getFromParent(ctx context.Context, path, id string) (model.Obj
 	parent, name := stdpath.Split(path)
 	parent = stdpath.Clean(parent)
 	parentID := d.GetRootId()
-	if stdpath.Clean(parent) != stdpath.Clean(d.parentPath) {
+	if parent != "/" && parent != stdpath.Clean(d.parentPath) {
 		if err := d.WaitLimit(ctx); err != nil {
 			return nil, err
 		}
@@ -270,6 +275,9 @@ func (d *Open115) getFromParent(ctx context.Context, path, id string) (model.Obj
 			}
 			parentID = parentObj.GetID()
 		} else {
+			if parentInfo == nil || parentInfo.FileID == "" {
+				return nil, errors.New("115 Open returned an incomplete parent lookup")
+			}
 			parentID = parentInfo.FileID
 		}
 	}
@@ -278,7 +286,7 @@ func (d *Open115) getFromParent(ctx context.Context, path, id string) (model.Obj
 		return nil, err
 	}
 	for _, file := range files {
-		if (id != "" && file.GetID() == id) || (id == "" && file.GetName() == name) {
+		if file.GetName() == name && (id == "" || file.GetID() == id) {
 			return file, nil
 		}
 	}
@@ -306,13 +314,13 @@ func (d *Open115) MakeDir(ctx context.Context, parentDir model.Obj, dirName stri
 
 func (d *Open115) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 	if err := d.WaitLimit(ctx); err != nil {
-		return err
+		return &mutationError{"not_sent", err}
 	}
 	_, err := d.client.Move(ctx, &sdk.MoveReq{
 		FileIDs: srcObj.GetID(),
 		ToCid:   dstDir.GetID(),
 	})
-	return err
+	return mutationRequestError(err)
 }
 
 func (d *Open115) MoveBatch(ctx context.Context, srcObjs []model.Obj, dstDir model.Obj) ([]error, error) {
@@ -337,7 +345,7 @@ func (d *Open115) MoveBatch(ctx context.Context, srcObjs []model.Obj, dstDir mod
 	if len(ids) == 0 {
 		return results, nil
 	}
-	markRemaining := func(remIDs []string, err error) {
+	markIDs := func(remIDs []string, err error) {
 		for _, id := range remIDs {
 			for _, index := range resultIndices[id] {
 				results[index] = err
@@ -348,10 +356,7 @@ func (d *Open115) MoveBatch(ctx context.Context, srcObjs []model.Obj, dstDir mod
 		end := min(start+open115MoveBatchChunkSize, len(ids))
 		chunkIDs := ids[start:end]
 		if err := d.WaitLimit(ctx); err != nil {
-			if start == 0 {
-				return results, err
-			}
-			markRemaining(ids[start:], err)
+			markIDs(ids[start:], &mutationError{"not_sent", err})
 			return results, nil
 		}
 		response, err := d.client.Move(ctx, &sdk.MoveReq{
@@ -359,10 +364,11 @@ func (d *Open115) MoveBatch(ctx context.Context, srcObjs []model.Obj, dstDir mod
 			ToCid:   dstDir.GetID(),
 		})
 		if err != nil {
-			if start == 0 {
-				return nil, err
+			if start == 0 && end == len(ids) && len(ids) == len(srcObjs) {
+				return nil, mutationRequestError(err)
 			}
-			markRemaining(ids[start:], err)
+			markIDs(chunkIDs, mutationRequestError(err))
+			markIDs(ids[end:], &mutationError{"not_sent", err})
 			return results, nil
 		}
 		moveErrors := moveBatchResponseErrors(response, chunkIDs)
@@ -389,8 +395,9 @@ func (d *Open115) Rename(ctx context.Context, srcObj model.Obj, newName string) 
 	}
 	obj, ok := srcObj.(*Obj)
 	if ok {
-		obj.Fn = newName
-		return srcObj, nil
+		renamed := *obj
+		renamed.Fn = newName
+		return &renamed, nil
 	}
 	return nil, nil
 }
@@ -409,7 +416,7 @@ func (d *Open115) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 
 func (d *Open115) Remove(ctx context.Context, obj model.Obj) error {
 	if err := d.WaitLimit(ctx); err != nil {
-		return err
+		return &mutationError{"not_sent", err}
 	}
 	_obj, ok := obj.(*Obj)
 	if !ok {
@@ -419,10 +426,7 @@ func (d *Open115) Remove(ctx context.Context, obj model.Obj) error {
 		FileIDs:  _obj.GetID(),
 		ParentID: _obj.Pid,
 	})
-	if err != nil {
-		return err
-	}
-	return nil
+	return mutationRequestError(err)
 }
 
 func (d *Open115) RemoveBatch(ctx context.Context, objs []model.Obj) ([]error, error) {
@@ -469,33 +473,31 @@ func (d *Open115) RemoveBatch(ctx context.Context, objs []model.Obj) ([]error, e
 			}
 		}
 	}
-	markUnsubmittedIDs := func(group deleteGroup, remIDs []string, err error) {
+	markIDs := func(group deleteGroup, remIDs []string, err error) {
 		for _, id := range remIDs {
 			for _, index := range group.indices[id] {
 				results[index] = err
 			}
 		}
 	}
-	failed := false
 	for groupIndex, group := range groups {
 		for start := 0; start < len(group.ids); start += open115RemoveBatchChunkSize {
 			end := min(start+open115RemoveBatchChunkSize, len(group.ids))
 			chunkIDs := group.ids[start:end]
 			if err := d.WaitLimit(ctx); err != nil {
-				markUnsubmittedIDs(group, group.ids[start:], err)
-				markUnsubmittedGroups(groupIndex+1, err)
-				failed = true
-				break
+				markIDs(group, group.ids[start:], &mutationError{"not_sent", err})
+				markUnsubmittedGroups(groupIndex+1, &mutationError{"not_sent", err})
+				return results, nil
 			}
 			deletedIDs, err := d.client.DelFile(ctx, &sdk.DelFileReq{
 				FileIDs:  strings.Join(chunkIDs, ","),
 				ParentID: group.parentID,
 			})
 			if err != nil {
-				markUnsubmittedIDs(group, group.ids[start:], err)
-				markUnsubmittedGroups(groupIndex+1, err)
-				failed = true
-				break
+				markIDs(group, chunkIDs, mutationRequestError(err))
+				markIDs(group, group.ids[end:], &mutationError{"not_sent", err})
+				markUnsubmittedGroups(groupIndex+1, &mutationError{"not_sent", err})
+				return results, nil
 			}
 			deleteErrors := batchResponseErrorForIDs(chunkIDs, deletedIDs, "deletion")
 			for _, id := range chunkIDs {
@@ -504,9 +506,6 @@ func (d *Open115) RemoveBatch(ctx context.Context, objs []model.Obj) ([]error, e
 					results[index] = itemErr
 				}
 			}
-		}
-		if failed {
-			break
 		}
 	}
 	return results, nil

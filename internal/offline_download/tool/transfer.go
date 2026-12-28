@@ -27,9 +27,10 @@ import (
 
 type TransferTask struct {
 	fs.TaskData
-	DeletePolicy DeletePolicy `json:"delete_policy"`
-	Url          string       `json:"url"`
-	groupID      string       `json:"-"`
+	Source115    *transfer115Binding `json:"source_115,omitempty"`
+	DeletePolicy DeletePolicy        `json:"delete_policy"`
+	Url          string              `json:"url"`
+	groupID      string              `json:"-"`
 }
 
 func (t *TransferTask) Run() error {
@@ -50,6 +51,9 @@ func (t *TransferTask) Run() error {
 	t.ClearEndTime()
 	t.SetStartTime(time.Now())
 	defer func() { t.SetEndTime(time.Now()) }()
+	if t.Source115 != nil {
+		return transferObjFile(t)
+	}
 	if t.SrcStorage == nil {
 		if t.DeletePolicy == UploadDownloadStream {
 			rr, err := stream.GetRangeReaderFromLink(t.GetTotalBytes(), &model.Link{URL: t.Url})
@@ -90,7 +94,7 @@ func (t *TransferTask) GetName() string {
 
 func (t *TransferTask) OnSucceeded() {
 	if t.DeletePolicy == DeleteOnUploadSucceed || t.DeletePolicy == DeleteAlways {
-		if t.SrcStorage == nil {
+		if t.SrcStorage == nil && t.Source115 == nil {
 			removeStdTemp(t)
 		} else {
 			removeObjTemp(t)
@@ -101,7 +105,7 @@ func (t *TransferTask) OnSucceeded() {
 
 func (t *TransferTask) OnFailed() {
 	if t.DeletePolicy == DeleteOnUploadFailed || t.DeletePolicy == DeleteAlways {
-		if t.SrcStorage == nil {
+		if t.SrcStorage == nil && t.Source115 == nil {
 			removeStdTemp(t)
 		} else {
 			removeObjTemp(t)
@@ -343,13 +347,27 @@ func transferObjPath(t *TransferTask) error {
 }
 
 func transferObjFile(t *TransferTask) error {
-	_, err := op.Get(t.Ctx(), t.SrcStorage, t.SrcActualPath)
-	if err != nil {
-		return errors.WithMessagef(err, "failed get src [%s] file", t.SrcActualPath)
+	var link *model.Link
+	var srcFile model.Obj
+	var err error
+	if t.Source115 != nil {
+		err = t.with115Source(func(source transfer115Source) error {
+			var linkErr error
+			link, srcFile, linkErr = op.Link(t.Ctx(), source, t.SrcActualPath, model.LinkArgs{})
+			return linkErr
+		})
+	} else {
+		if _, err := op.Get(t.Ctx(), t.SrcStorage, t.SrcActualPath); err != nil {
+			return errors.WithMessagef(err, "failed get src [%s] file", t.SrcActualPath)
+		}
+		link, srcFile, err = op.Link(t.Ctx(), t.SrcStorage, t.SrcActualPath, model.LinkArgs{})
 	}
-	link, srcFile, err := op.Link(t.Ctx(), t.SrcStorage, t.SrcActualPath, model.LinkArgs{})
 	if err != nil {
 		return errors.WithMessagef(err, "failed get [%s] link", t.SrcActualPath)
+	}
+	if t.Source115 != nil && srcFile.GetID() != t.Source115.FileID {
+		_ = link.Close()
+		return errors.New("115 Open transfer link belongs to another file")
 	}
 	// any link provided is seekable
 	ss, err := stream.NewSeekableStream(&stream.FileStream{
@@ -365,6 +383,22 @@ func transferObjFile(t *TransferTask) error {
 }
 
 func removeObjTemp(t *TransferTask) {
+	if t.Source115 != nil {
+		err := t.with115Source(func(source transfer115Source) error {
+			file, err := source.Get(t.Ctx(), t.SrcActualPath)
+			if err != nil {
+				return err
+			}
+			if file.IsDir() || file.GetID() != t.Source115.FileID {
+				return errors.New("115 Open transfer source file changed")
+			}
+			return op.RemoveIfSameID(t.Ctx(), t.SrcStorage, t.SrcActualPath, file.GetID())
+		})
+		if err != nil {
+			log.Errorf("failed to remove 115 Open transfer source: %v", err)
+		}
+		return
+	}
 	srcObj, err := op.Get(t.Ctx(), t.SrcStorage, t.SrcActualPath)
 	if err != nil || srcObj.IsDir() {
 		return

@@ -64,6 +64,42 @@ func assertCloudDelete115Preserved(t *testing.T, store *download115TestStore) {
 	}
 }
 
+func TestDownload115CancelLostReplyAfterRestart(t *testing.T) {
+	_, owner := setupDownloadManagerDB(t)
+	download, store, client := newCloudDelete115TestTask(t, "cancel")
+	download.SetState(tache.StateRunning)
+	client.delete = func(context.Context, Open115Reference) error {
+		if state := store.snapshot().CloudDeleteState; state != CloudDeleteDeleting {
+			t.Errorf("before dispatch state=%s", state)
+		}
+		return context.DeadlineExceeded
+	}
+	download.Cancel()
+	if err := download.Run(); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	record := *store.snapshot()
+	if record.CloudDeleteState != CloudDeleteUnknown || record.DeletedAt != nil {
+		t.Errorf("after lost reply state=%s deleted=%v", record.CloudDeleteState, record.DeletedAt)
+	}
+	record.CreatorID = owner.ID
+	createManager115Record(t, record)
+	restored, err := restore115Download(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored.tool = client
+	if _, err := restored.DeleteCloudRecord(context.Background(), false); err == nil {
+		t.Fatal("reappeared hash allowed deletion")
+	}
+	client.lookup = func(context.Context, Open115Reference) (*Open115TaskStatus, error) { return nil, nil }
+	result, err := restored.DeleteCloudRecord(context.Background(), false)
+	queries, deletes := client.calls()
+	if err != nil || !result.LocalDeleted || queries != 2 || deletes != 1 {
+		t.Fatalf("queries=%d deletes=%d result=%+v err=%v", queries, deletes, result, err)
+	}
+}
+
 func TestDownload115CloudDeletionAllowsAllLocalStatesWithoutLookup(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

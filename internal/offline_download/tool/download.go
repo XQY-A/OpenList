@@ -46,8 +46,10 @@ type DownloadTask struct {
 	open115BatchIndex      int
 	open115BatchSize       int
 	open115Batch           *open115Batch
+	retryNotSent           bool
 	open115Store           offline115Store
 	cloudName              string
+	cloudFileID            string
 	cloudAddTime           int64
 	deleteSourceFile       bool
 	sourceFileDeleteState  string

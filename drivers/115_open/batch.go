@@ -4,7 +4,29 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	sdk "github.com/OpenListTeam/115-sdk-go"
 )
+
+type mutationError struct {
+	status string
+	err    error
+}
+
+func (failure *mutationError) Error() string       { return failure.err.Error() }
+func (failure *mutationError) Unwrap() error       { return failure.err }
+func (failure *mutationError) BatchStatus() string { return failure.status }
+
+func mutationRequestError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var refusal *sdk.Error
+	if errors.As(err, &refusal) && (refusal.Code != 0 || refusal.Message != "") {
+		return &mutationError{"failed", err}
+	}
+	return &mutationError{"unknown", err}
+}
 
 func moveBatchResultStatus(value any) (bool, bool) {
 	switch current := value.(type) {
@@ -96,7 +118,7 @@ func moveBatchResponseErrors(response any, ids []string) map[string]error {
 			if message == "" {
 				message = fmt.Sprintf("115 API reported that file %s failed to move", id)
 			}
-			itemErrors[id] = errors.New(message)
+			itemErrors[id] = &mutationError{"failed", errors.New(message)}
 			confirmed[id] = struct{}{}
 			explicitResult = true
 		}

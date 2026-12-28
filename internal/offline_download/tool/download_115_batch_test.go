@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
@@ -25,6 +26,7 @@ type batchSubmissionStub struct {
 	panicVal    any
 	submitted   []string
 	singleCalls int
+	onBatch     func([]string) ([]Open115Receipt, error)
 }
 
 func (stub *batchSubmissionStub) Prepare(context.Context, string) (*Open115Submission, error) {
@@ -37,12 +39,299 @@ func (stub *batchSubmissionStub) Prepare(context.Context, string) (*Open115Submi
 		SubmitBatch: func(_ context.Context, urls []string) ([]Open115Receipt, error) {
 			stub.calls++
 			stub.submitted = append([]string(nil), urls...)
+			if stub.onBatch != nil {
+				return stub.onBatch(urls)
+			}
 			if stub.panicVal != nil {
 				panic(stub.panicVal)
 			}
 			return stub.receipts, stub.err
 		},
 	}, nil
+}
+
+func dispatchFixture(size int) ([]*DownloadTask, *batchSubmissionStub) {
+	cloud := &batchSubmissionStub{download115TestTool: &download115TestTool{reference: Open115Reference{StorageID: 12, AccountID: "dispatch"}}}
+	tasks := make([]*DownloadTask, size)
+	batch := &open115Batch{tasks: tasks}
+	for index := range tasks {
+		uri := fmt.Sprintf("magnet:?xt=urn:btih:%040x", index+1)
+		if index%2 == 1 {
+			uri = fmt.Sprintf("ed2k://|file|episode-%d|1024|%032x|/", index, index+1)
+		}
+		member, _ := new115BatchTask(fmt.Sprintf("worker-%d", index), index, uri, SubmissionPending, size)
+		member.TempDir = member.DstDirPath
+		member.tool, member.open115Batch = cloud, batch
+		tasks[index] = member
+		cloud.receipts = append(cloud.receipts, Open115Receipt{State: boolPointer(true), InfoHash: "hash-" + member.GetID(), URL: uri})
+	}
+	return tasks, cloud
+}
+
+func TestOpen115BatchOnlineEnqueue(t *testing.T) {
+	newDownload115TestTask(t)
+	previous := DownloadTaskManager
+	defer func() { DownloadTaskManager = previous }()
+	synctest.Test(t, func(t *testing.T) {
+		tasks, cloud := dispatchFixture(30)
+		for _, member := range tasks {
+			member.Base.SetCtx(nil)
+		}
+		writes := 0
+		options := tache.DefaultOptions()
+		options.PersistDebounce = nil
+		options.PersistReadFunction = func() ([]byte, error) { return []byte("[]"), nil }
+		options.PersistWriteFunction = func([]byte) error {
+			writes++
+			if writes == 2 {
+				synctest.Wait()
+				if cloud.calls != 0 || tasks[0].GetState() != tache.StateRunning {
+					t.Errorf("during partial Add: state=%v submissions=%d", tasks[0].GetState(), cloud.calls)
+				}
+			}
+			return nil
+		}
+		DownloadTaskManager = tache.NewManager[*DownloadTask](tache.WithOptions(*options))
+		if err := EnqueueOpen115Batch(tasks); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		for _, member := range tasks {
+			if member.GetState() != tache.StateSucceeded {
+				t.Fatalf("%s state=%v err=%v", member.GetID(), member.GetState(), member.GetErr())
+			}
+		}
+		if cloud.calls != 1 || len(cloud.submitted) != 30 || len(cloud.lookups) != 30 {
+			t.Fatalf("calls=%d urls=%d lookups=%d", cloud.calls, len(cloud.submitted), len(cloud.lookups))
+		}
+	})
+}
+
+func TestOpen115BatchOnlineGateExits(t *testing.T) {
+	newDownload115TestTask(t)
+	previous := DownloadTaskManager
+	defer func() { DownloadTaskManager = previous }()
+	for _, fail := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			tasks, cloud := dispatchFixture(3)
+			for _, member := range tasks {
+				member.Base.SetCtx(nil)
+			}
+			writes := 0
+			options := tache.DefaultOptions()
+			options.PersistDebounce = nil
+			options.PersistReadFunction = func() ([]byte, error) { return []byte("[]"), nil }
+			options.PersistWriteFunction = func([]byte) error {
+				writes++
+				if writes == 2 {
+					synctest.Wait()
+					if fail {
+						DownloadTaskManager = nil
+					} else {
+						tasks[0].Cancel()
+						cloud.receipts = cloud.receipts[1:]
+						synctest.Wait()
+					}
+				}
+				return nil
+			}
+			DownloadTaskManager = tache.NewManager[*DownloadTask](tache.WithOptions(*options))
+			err := EnqueueOpen115Batch(tasks)
+			synctest.Wait()
+			if fail {
+				if err == nil || cloud.calls != 0 || tasks[0].GetState() != tache.StateFailed || tasks[1].GetState() != tache.StateFailed {
+					t.Fatalf("enqueue failure err=%v submissions=%d states=%d,%d", err, cloud.calls, tasks[0].GetState(), tasks[1].GetState())
+				}
+			} else if err != nil || cloud.calls != 1 || len(cloud.submitted) != 2 || tasks[0].GetState() != tache.StateCanceled || tasks[1].GetState() != tache.StateSucceeded || tasks[2].GetState() != tache.StateSucceeded {
+				t.Fatalf("enqueue cancellation err=%v submissions=%d urls=%v", err, cloud.calls, cloud.submitted)
+			}
+		})
+	}
+}
+
+func TestOpen115BatchLateWorker(t *testing.T) {
+	tasks, cloud := dispatchFixture(2)
+	entered, release := make(chan struct{}), make(chan struct{})
+	cloud.onBatch = func([]string) ([]Open115Receipt, error) {
+		close(entered)
+		<-release
+		return cloud.receipts, nil
+	}
+	done := make(chan error, 2)
+	go func() { done <- tasks[0].Run() }()
+	<-entered
+	go func() { done <- tasks[1].Run() }()
+	select {
+	case err := <-done:
+		close(release)
+		<-done
+		t.Fatalf("worker exited before receipt: %v", err)
+	case <-time.After(50 * time.Millisecond):
+		close(release)
+	}
+	for range tasks {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cloud.calls != 1 || len(cloud.lookups) != 2 {
+		t.Fatalf("submissions=%d lookups=%v", cloud.calls, cloud.lookups)
+	}
+}
+
+func TestOpen115BatchChunkBoundary(t *testing.T) {
+	for _, timeout := range []bool{true, false} {
+		t.Run(fmt.Sprint("timeout-", timeout), func(t *testing.T) {
+			tasks, cloud := dispatchFixture(101)
+			tail := tasks[100]
+			entered, release := make(chan struct{}), make(chan struct{})
+			cloud.onBatch = func(urls []string) ([]Open115Receipt, error) {
+				close(entered)
+				<-release
+				if timeout {
+					return nil, context.DeadlineExceeded
+				}
+				return cloud.receipts[:100], nil
+			}
+			done := make(chan error, 1)
+			go func() { done <- tasks[0].Run() }()
+			<-entered
+			during := tail.Open115SubmissionState()
+			if info := tail.Get115TaskInfo(); info.SubmissionState != SubmissionPending || info.CanDeleteCloudRecord {
+				t.Errorf("waiting tail exposed as %+v", info)
+			}
+			if !timeout {
+				tail.Cancel()
+			}
+			close(release)
+			err := <-done
+			if len(cloud.submitted) != 100 || cloud.calls != 1 || cloud.singleCalls != 0 || slices.Contains(cloud.submitted, tail.Url) || during == SubmissionSubmitting {
+				t.Errorf("first chunk=%d tail state=%s calls=%d+%d", len(cloud.submitted), during, cloud.calls, cloud.singleCalls)
+			}
+			if !timeout {
+				if err != nil || tail.Open115SubmissionState() != SubmissionFailed || !errors.Is(tail.open115Batch.submit(tail), context.Canceled) {
+					t.Fatalf("err=%v canceled tail=%s", err, tail.Open115SubmissionState())
+				}
+				return
+			}
+			if err == nil || tasks[0].Retryable() || tasks[0].Open115SubmissionState() != SubmissionUnknown {
+				t.Fatalf("sent chunk err=%v state=%s", err, tasks[0].Open115SubmissionState())
+			}
+			if tail.Run() == nil || !tail.Retryable() || tail.Open115SubmissionState() == SubmissionUnknown {
+				t.Fatalf("unsent tail state=%s retryable=%v", tail.Open115SubmissionState(), tail.Retryable())
+			}
+			tail.SetState(tache.StateFailed)
+			if info := tail.Get115TaskInfo(); info.SubmissionState != SubmissionFailed || info.CanDeleteCloudRecord {
+				t.Errorf("terminal tail exposed as %+v", info)
+			}
+			if err := restore115Batches(tasks); err != nil {
+				t.Fatal(err)
+			}
+			var retry *DownloadTask
+			if err := tail.RetryWith(func(next *DownloadTask) { retry = next }); err != nil {
+				t.Fatal(err)
+			}
+			retry.SetCtx(context.Background())
+			if info := retry.Get115TaskInfo(); info.SubmissionState != SubmissionPending {
+				t.Errorf("retry exposed as %+v", info)
+			}
+			if err := retry.Run(); err != nil || retry.open115Batch != tasks[0].open115Batch || cloud.calls != 1 || cloud.singleCalls != 1 || retry.Open115Reference().InfoHash == "" {
+				t.Fatalf("retry err=%v calls=%d+%d", err, cloud.calls, cloud.singleCalls)
+			}
+		})
+	}
+}
+
+func TestOpen115BatchUnsentAutoRetry(t *testing.T) {
+	newDownload115TestTask(t)
+	tasks, cloud := dispatchFixture(101)
+	cloud.err = context.DeadlineExceeded
+	if err := tasks[0].Run(); err == nil {
+		t.Fatal("expected first chunk timeout")
+	}
+	tail := tasks[100]
+	tail.SetRetry(0, 1)
+	worker := tache.Worker[*DownloadTask]{}
+	worker.Execute(tail)
+	if tail.GetState() != tache.StateSucceeded || tail.Get115TaskInfo().SubmissionState != SubmissionAccepted || cloud.singleCalls != 1 || cloud.calls != 1 {
+		t.Fatalf("tail state=%v receipt=%+v calls=%d+%d", tail.GetState(), tail.Get115TaskInfo(), cloud.calls, cloud.singleCalls)
+	}
+}
+
+func TestOpen115BatchUnsentRetryDuplicateReceipt(t *testing.T) {
+	tasks, cloud := dispatchFixture(201)
+	cloud.receipts[0].InfoHash = "single-cloud-hash"
+	cloud.onBatch = func([]string) ([]Open115Receipt, error) {
+		if cloud.calls == 1 {
+			return cloud.receipts[:100], nil
+		}
+		return nil, context.DeadlineExceeded
+	}
+	if err := tasks[0].Run(); err != nil {
+		t.Fatal(err)
+	}
+	tail := tasks[200]
+	tail.SetState(tache.StateFailed)
+	var retry *DownloadTask
+	if err := tail.RetryWith(func(next *DownloadTask) { retry = next }); err != nil {
+		t.Fatal(err)
+	}
+	retry.SetCtx(context.Background())
+	if err := retry.Run(); err == nil || retry.Open115SubmissionState() != SubmissionUnknown || retry.Get115TaskInfo().CanDeleteCloudRecord || retry.Retryable() || len(cloud.lookups) != 1 {
+		t.Fatalf("duplicate retry state=%s err=%v lookups=%d", retry.Open115SubmissionState(), err, len(cloud.lookups))
+	}
+}
+
+func TestOpen115BatchUnsentRestart(t *testing.T) {
+	_, creator := setupDownloadManagerDB(t)
+	for index, state := range []string{SubmissionSubmitting, "not_sent"} {
+		record := manager115Record(t, fmt.Sprint(index), creator.ID, tache.StateRunning, state)
+		record.StorageID, record.AccountID = 12, "dispatch"
+		record.BatchID, record.BatchIndex, record.BatchSize = "restart-unsent", index, 2
+		createManager115Record(t, record)
+	}
+	manager, err := NewDownloadTaskManager(2, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := manager.GetByID("0")
+	tail, _ := manager.GetByID("1")
+	if first.Retryable() || first.Get115TaskInfo().SubmissionState != SubmissionUnknown || tail.Get115TaskInfo().SubmissionState != SubmissionFailed || !tail.Retryable() || tail.GetState() != tache.StateFailed {
+		t.Fatalf("first=%+v tail=%+v", first.Get115TaskInfo(), tail.Get115TaskInfo())
+	}
+}
+
+func TestOpen115BatchDuplicateAcrossChunks(t *testing.T) {
+	tasks, cloud := dispatchFixture(102)
+	cloud.receipts[100].InfoHash = cloud.receipts[0].InfoHash
+	cloud.onBatch = func(urls []string) ([]Open115Receipt, error) {
+		if cloud.calls == 1 {
+			return cloud.receipts[:100], nil
+		}
+		return cloud.receipts[100:], nil
+	}
+	for _, index := range []int{0, 100} {
+		member := tasks[index]
+		if err := member.Run(); err == nil || member.Get115TaskInfo().CanDeleteCloudRecord || member.Open115SubmissionState() != SubmissionUnknown || member.Retryable() {
+			t.Errorf("duplicate hash index=%d state=%s err=%v", index, member.Open115SubmissionState(), err)
+		}
+	}
+	if cloud.calls != 2 || tasks[1].Open115SubmissionState() != SubmissionAccepted || tasks[101].Open115SubmissionState() != SubmissionAccepted {
+		t.Fatalf("unrelated receipts lost; submissions=%d", cloud.calls)
+	}
+}
+
+func TestOpen115BatchConflictingIdentity(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"magnet:?xt=urn:btih:1111111111111111111111111111111111111111", "magnet:?xt=urn:btih:2222222222222222222222222222222222222222"},
+		{"ed2k://|file|a|123|11111111111111111111111111111111|/", "ed2k://|file|a|456|22222222222222222222222222222222|/"},
+	} {
+		tasks, cloud := dispatchFixture(2)
+		tasks[1].Url, cloud.receipts[1].URL = pair[0], pair[1]
+		if err := tasks[1].open115Batch.submit(tasks[1]); err == nil || tasks[1].Open115SubmissionState() != SubmissionUnknown || tasks[1].Open115Reference().InfoHash != "" || tasks[0].Open115SubmissionState() != SubmissionAccepted {
+			t.Errorf("conflicting URL %s bound to %+v", pair[1], tasks[1].Open115Reference())
+		}
+	}
 }
 
 func new115BatchTask(id string, index int, url, state string, size int) (*DownloadTask, *download115TestStore) {
@@ -769,6 +1058,67 @@ func TestOpen115BatchStateFalseWithInfoHashDoesNotPoisonTransferSafe(t *testing.
 	}
 	if !batch.transferSafe {
 		t.Fatal("single-item state:false rejection with info_hash poisoned batch.transferSafe")
+	}
+}
+
+func TestOpen115BatchLastTerminalRechecksTransfer(t *testing.T) {
+	for _, state := range []tache.State{tache.StateFailed, tache.StateCanceled} {
+		tasks, cloud := dispatchFixture(2)
+		for _, member := range tasks {
+			member.TempDir = "/shared"
+			if err := member.set115Submission(SubmissionAccepted, member.GetID(), cloud.reference); err != nil {
+				t.Fatal(err)
+			}
+		}
+		first, last := tasks[0], tasks[1]
+		batch := first.open115Batch
+		batch.transferSafe = true
+		batch.persistTransferState = func(string) error { return nil }
+		var transferred []string
+		batch.transfer = func(member *DownloadTask) error {
+			if member.Ctx().Err() != nil {
+				t.Fatal("canceled context")
+			}
+			transferred = append(transferred, member.GetID())
+			return nil
+		}
+		if err := first.Transfer(); err != nil {
+			t.Fatal(err)
+		}
+		first.SetState(tache.StateSucceeded)
+		last.SetState(tache.StateErrored)
+		if len(transferred) != 0 {
+			t.Fatal("transferred during retry")
+		}
+		if state == tache.StateCanceled {
+			ctx, cancel := context.WithCancel(context.Background())
+			last.SetCtx(ctx)
+			last.SetCancelFunc(cancel)
+			last.Cancel()
+			if !slices.Equal(transferred, []string{first.GetID()}) {
+				t.Errorf("queued cancellation still waiting for a worker: %v", transferred)
+			}
+		}
+		last.SetState(state)
+		last.SetState(state)
+		if !slices.Equal(transferred, []string{first.GetID()}) {
+			t.Errorf("last state=%v transferred=%v", state, transferred)
+		}
+	}
+}
+
+func TestOpen115BatchAllFailedDoesNotTransfer(t *testing.T) {
+	tasks, cloud := dispatchFixture(2)
+	batch := tasks[0].open115Batch
+	batch.transferSafe = true
+	batch.transfer = func(*DownloadTask) error { t.Fatal("no successful member"); return nil }
+	batch.persistTransferState = func(string) error { t.Fatal("unexpected transfer"); return nil }
+	for _, member := range tasks {
+		member.TempDir = "/shared"
+		if err := member.set115Submission(SubmissionAccepted, member.GetID(), cloud.reference); err != nil {
+			t.Fatal(err)
+		}
+		member.SetState(tache.StateFailed)
 	}
 }
 

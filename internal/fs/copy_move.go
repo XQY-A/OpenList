@@ -279,6 +279,7 @@ func MoveBatch(ctx context.Context, srcPaths []string, dstDirPath string, skipHo
 			}
 			results[index].Task, results[index].Err = Move(moveCtx, srcPath, dstDirPath)
 			if results[index].Err != nil {
+				results[index].Err = &errs.BatchStopped{Err: results[index].Err}
 				break
 			}
 		}

@@ -38,21 +38,11 @@ func Key(storage driver.Driver, path string) string {
 
 // recursively delete directory and its children from dirCache
 func (cm *CacheManager) DeleteDirectoryTree(storage driver.Driver, dirPath string) {
-	if storage.Config().NoCache {
-		return
-	}
 	cm.deleteDirectoryTree(Key(storage, dirPath))
 }
 func (cm *CacheManager) deleteDirectoryTree(key string) {
-	if dirCache, exists := cm.dirCache.Pop(key); exists {
-		for _, obj := range dirCache.objs {
-			if obj.IsDir() {
-				cm.deleteDirectoryTree(stdpath.Join(key, obj.GetName()))
-			} else {
-				cm.linkCache.DeleteKey(stdpath.Join(key, obj.GetName()))
-			}
-		}
-	}
+	cm.dirCache.DeleteTree(key)
+	cm.linkCache.DeleteTree(key)
 }
 
 // remove directory from dirCache
@@ -68,7 +58,9 @@ func (cm *CacheManager) DeleteDirectory(storage driver.Driver, dirPath string) {
 // if it's a file, remove its link from linkCache.
 func (cm *CacheManager) removeDirectoryObject(storage driver.Driver, dirPath string, obj model.Obj) {
 	key := Key(storage, dirPath)
-	if !obj.IsDir() {
+	if obj.IsDir() {
+		cm.deleteDirectoryTree(stdpath.Join(key, obj.GetName()))
+	} else {
 		cm.linkCache.DeleteKey(stdpath.Join(key, obj.GetName()))
 	}
 
@@ -76,9 +68,6 @@ func (cm *CacheManager) removeDirectoryObject(storage driver.Driver, dirPath str
 		return
 	}
 	if cache, exist := cm.dirCache.Get(key); exist {
-		if obj.IsDir() {
-			cm.deleteDirectoryTree(stdpath.Join(key, obj.GetName()))
-		}
 		cache.RemoveObject(obj.GetName())
 	}
 }

@@ -70,5 +70,6 @@ func InitTaskManager() {
 		for range max(downloadWorkers, 1) {
 			tool.DownloadTaskManager.Start()
 		}
+		tool.Resume115BatchTransfers(tool.DownloadTaskManager.GetAll())
 	}()
 }

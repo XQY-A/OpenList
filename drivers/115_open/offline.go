@@ -167,7 +167,13 @@ type OfflineTaskRejectedError struct {
 	Err error
 }
 
-const open115OfflineBatchChunkSize = 100
+const OfflineBatchChunkSize = 100
+
+type offlineDispatchKey struct{}
+
+func WithOfflineDispatch(ctx context.Context, filter func(int) bool) context.Context {
+	return context.WithValue(ctx, offlineDispatchKey{}, filter)
+}
 
 type OfflineAddReceipt struct {
 	State    *bool         `json:"state"`
@@ -327,8 +333,8 @@ func (d *Open115) addOfflineTaskURIs(ctx context.Context, uris []string, dstDir 
 			})
 		}
 	}
-	for start := 0; start < len(uris); start += open115OfflineBatchChunkSize {
-		end := min(start+open115OfflineBatchChunkSize, len(uris))
+	for start := 0; start < len(uris); start += OfflineBatchChunkSize {
+		end := min(start+OfflineBatchChunkSize, len(uris))
 		chunk := uris[start:end]
 		if err := d.WaitLimit(ctx); err != nil {
 			if start == 0 {
@@ -336,6 +342,18 @@ func (d *Open115) addOfflineTaskURIs(ctx context.Context, uris []string, dstDir 
 			}
 			appendRejected(uris[start:], 0, err.Error())
 			return allReceipts, nil
+		}
+		if filter, ok := ctx.Value(offlineDispatchKey{}).(func(int) bool); ok {
+			selected := make([]string, 0, len(chunk))
+			for index, uri := range chunk {
+				if filter(start + index) {
+					selected = append(selected, uri)
+				}
+			}
+			chunk = selected
+			if len(chunk) == 0 {
+				continue
+			}
 		}
 		var receipts []OfflineAddReceipt
 		_, err := d.client.AuthRequest(ctx, sdk.ApiAddOffline, http.MethodPost, &receipts, sdk.ReqWithForm(sdk.Form{

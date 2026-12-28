@@ -1098,6 +1098,10 @@ func Test115AddDownloadEnqueueFailureClearsTaskIDAndSetsError(t *testing.T) {
 	})
 	// Nil manager forces EnqueueOpen115Batch and EnqueueDownloadTask to fail.
 	tool.DownloadTaskManager = nil
+	before, err := db.GetOfflineDownload115Tasks()
+	if err != nil {
+		t.Fatal(err)
+	}
 	owner := &model.User{ID: 101, Username: "enqueue fail", Role: model.GENERAL, Permission: 1 << 2, BasePath: "/"}
 	response := requestAddDownload(t, owner, AddOfflineDownloadReq{
 		Urls: []string{
@@ -1123,5 +1127,9 @@ func Test115AddDownloadEnqueueFailureClearsTaskIDAndSetsError(t *testing.T) {
 		if res.TaskID != "" || res.Error == "" {
 			t.Fatalf("results[%d] = %+v, want empty task_id and non-empty error", i, res)
 		}
+	}
+	after, err := db.GetOfflineDownload115Tasks()
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("recovery set after failed enqueue: before=%d after=%d err=%v", len(before), len(after), err)
 	}
 }

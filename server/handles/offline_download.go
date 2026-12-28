@@ -406,6 +406,7 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 	taskIndexes := make(map[*tool.DownloadTask]int, len(req.Urls))
 	hasURL := false
 	var firstErr error
+	create := tool.PrepareOpen115Downloads(c, path, tool.DeletePolicy(req.DeletePolicy))
 	for index, url := range req.Urls {
 		result := addOfflineDownloadResult{Index: index}
 		trimmedURL := strings.TrimSpace(url)
@@ -415,12 +416,7 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 			continue
 		}
 		hasURL = true
-		t, err := tool.NewDownloadTask(c, &tool.AddURLArgs{
-			URL:          trimmedURL,
-			DstDirPath:   path,
-			Tool:         req.Tool,
-			DeletePolicy: tool.DeletePolicy(req.DeletePolicy),
-		})
+		t, err := create(trimmedURL)
 		if err == nil && t == nil {
 			err = errors.New("offline download task was not created")
 		}
@@ -478,15 +474,28 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 			batchID = ""
 		}
 	}
+	recordFailure := func(download *tool.DownloadTask, err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+		result := &results[taskIndexes[download]]
+		result.Error = common.ErrorMessage(err)
+		result.TaskID = ""
+	}
+	retire := func(download *tool.DownloadTask, err error) {
+		if cleanupErr := download.RemoveLocal(); cleanupErr != nil {
+			err = errors.Wrapf(err, "failed to retire unqueued task: %v", cleanupErr)
+		}
+		recordFailure(download, err)
+	}
 	persisted := make([]*tool.DownloadTask, 0, len(created))
 	for _, download := range created {
+		if tool.DownloadTaskManager == nil {
+			recordFailure(download, errors.New("offline download task manager is not initialized"))
+			continue
+		}
 		if err := tool.PersistDownloadTask(download); err != nil {
-			result := &results[taskIndexes[download]]
-			result.Error = common.ErrorMessage(err)
-			result.TaskID = ""
-			if firstErr == nil {
-				firstErr = err
-			}
+			recordFailure(download, err)
 			continue
 		}
 		persisted = append(persisted, download)
@@ -503,64 +512,31 @@ func add115OfflineDownloads(c *gin.Context, path string, req AddOfflineDownloadR
 			size = 0
 		}
 		if err := tool.ResizeOpen115Batch(persistedBatch, batchID, size); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
 			for _, download := range persistedBatch {
-				result := &results[taskIndexes[download]]
-				result.Error = common.ErrorMessage(err)
-				result.TaskID = ""
+				retire(download, err)
 			}
 			persistedBatch = nil
 		} else if size == 0 {
 			persistedBatch = nil
 		}
 	}
-	batchEnqueued := false
 	if len(persistedBatch) > 1 {
 		if err := tool.EnqueueOpen115Batch(persistedBatch); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
 			for _, download := range persistedBatch {
-				result := &results[taskIndexes[download]]
-				result.Error = common.ErrorMessage(err)
-				result.TaskID = ""
+				retire(download, err)
 			}
 		} else {
-			batchEnqueued = true
 			for _, download := range persistedBatch {
 				tasks = append(tasks, download)
 			}
 		}
 	}
-	if len(persistedBatch) != 0 && !batchEnqueued && batchID != "" {
-		if err := tool.ResizeOpen115Batch(persistedBatch, batchID, 0); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			for _, download := range persistedBatch {
-				result := &results[taskIndexes[download]]
-				result.Error = common.ErrorMessage(err)
-				result.TaskID = ""
-			}
-			persistedBatch = nil
-		}
-	}
 	for _, download := range persisted {
-		if batchEnqueued && containsDownload(persistedBatch, download) {
-			continue
-		}
-		if download.IsOpen115BatchTask() && batchID != "" {
+		if download.IsOpen115BatchTask() {
 			continue
 		}
 		if err := tool.EnqueueDownloadTask(download); err != nil {
-			result := &results[taskIndexes[download]]
-			result.Error = common.ErrorMessage(err)
-			result.TaskID = ""
-			if firstErr == nil {
-				firstErr = err
-			}
+			retire(download, err)
 		} else {
 			result := &results[taskIndexes[download]]
 			result.TaskID = download.GetID()

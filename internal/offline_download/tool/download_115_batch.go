@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base32"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -13,19 +14,18 @@ import (
 
 	_115_open "github.com/OpenListTeam/OpenList/v4/drivers/115_open"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/tache"
 )
 
 type open115Batch struct {
 	once                 sync.Once
-	transferOnce         sync.Once
+	ready                chan struct{}
+	enqueueErr           error
 	mu                   sync.Mutex
 	dispatchMu           sync.Mutex
-	dispatchStarted      bool
 	tasks                []*DownloadTask
 	results              map[string]error
-	transferErr          error
+	manifest             transferManifest
 	transferSafe         bool
 	completed            map[string]bool
 	transferState        string
@@ -80,7 +80,7 @@ func ResizeOpen115Batch(tasks []*DownloadTask, batchID string, size int) error {
 }
 
 func EnqueueOpen115Batch(tasks []*DownloadTask) error {
-	if len(tasks) < 2 {
+	if len(tasks) < 2 || tasks[0] == nil {
 		return errors.New("at least two 115 Open tasks are required for a batch")
 	}
 	batchID := tasks[0].open115BatchID
@@ -93,12 +93,14 @@ func EnqueueOpen115Batch(tasks []*DownloadTask) error {
 			return errors.New("115 Open offline download batch membership is inconsistent")
 		}
 	}
-	batch := &open115Batch{tasks: append([]*DownloadTask(nil), tasks...)}
+	batch := &open115Batch{tasks: slices.Clone(tasks), ready: make(chan struct{})}
+	defer close(batch.ready)
 	for _, download := range tasks {
 		download.open115Batch = batch
 	}
 	for _, download := range tasks {
 		if err := EnqueueDownloadTask(download); err != nil {
+			batch.enqueueErr = err
 			return err
 		}
 	}
@@ -120,7 +122,11 @@ func restore115Batches(tasks []*DownloadTask) error {
 		allFinal := true
 		ownerID := uint(0)
 		storageID, accountID := uint(0), ""
-		transferState := ""
+		if members[0].open115 == nil {
+			return fmt.Errorf("115 Open batch %s is missing its durable record", batchID)
+		}
+		transferState := members[0].open115.BatchTransferState
+		manifest := members[0].open115.BatchTransferManifest
 		completed := make(map[string]bool, len(members))
 		for _, member := range members {
 			if member.open115 == nil || member.open115BatchID != batchID {
@@ -148,19 +154,17 @@ func restore115Batches(tasks []*DownloadTask) error {
 			if member.DstDirPath != members[0].DstDirPath || member.DeletePolicy != members[0].DeletePolicy {
 				metadataValid = false
 			}
-			if transferState == "" {
-				transferState = member.open115.BatchTransferState
-			} else if member.open115.BatchTransferState != transferState {
+			if member.open115.BatchTransferState != transferState || member.open115.BatchTransferManifest != manifest {
 				metadataValid = false
 			}
 			if member.open115.BatchCloudComplete {
 				completed[member.GetID()] = true
 			}
 			subState := member.Open115SubmissionState()
-			if subState != SubmissionAccepted && subState != SubmissionFailed {
+			if subState != SubmissionAccepted && subState != SubmissionFailed && subState != SubmissionNotSent {
 				allFinal = false
 			}
-			if subState == SubmissionAccepted {
+			if subState == SubmissionAccepted || subState == SubmissionNotSent {
 				reference := member.Open115Reference()
 				if reference.StorageID == 0 || reference.AccountID == "" {
 					metadataValid = false
@@ -180,11 +184,14 @@ func restore115Batches(tasks []*DownloadTask) error {
 				return err
 			}
 		}
-		if transferState == "completed" {
-			for _, member := range members {
-				if batchTransferMemberActive(member) && !completed[member.GetID()] {
-					transferValid = false
-				}
+		if manifest != "" {
+			if err := json.Unmarshal([]byte(manifest), &batch.manifest); err != nil || batch.manifest == nil {
+				transferValid = false
+			}
+		} else if transferState == "completed" {
+			batch.manifest = make(transferManifest)
+			for id := range completed {
+				batch.manifest[id] = map[string]string{}
 			}
 		}
 		if !transferValid && (transferState == "completed" || transferState == "transferring") {
@@ -208,6 +215,10 @@ func restore115Batches(tasks []*DownloadTask) error {
 			}
 		} else if transferValid && transferState != "unknown" {
 			batch.transferSafe = true
+			if !allFinal {
+				batch.ready = make(chan struct{})
+				close(batch.ready)
+			}
 		}
 		for _, member := range members {
 			member.open115Batch = batch
@@ -231,7 +242,7 @@ func restore115Batches(tasks []*DownloadTask) error {
 func mark115BatchInterrupted(batchID string, members []*DownloadTask) error {
 	for _, download := range members {
 		state := download.Open115SubmissionState()
-		if state == SubmissionAccepted || state == SubmissionFailed {
+		if state == SubmissionAccepted || state == SubmissionFailed || state == SubmissionNotSent {
 			continue
 		}
 		if err := download.set115Submission(SubmissionUnknown, "", Open115Reference{}); err != nil {
@@ -245,23 +256,26 @@ func mark115BatchInterrupted(batchID string, members []*DownloadTask) error {
 
 func (batch *open115Batch) submit(current *DownloadTask) error {
 	batch.once.Do(func() {
+		batch.mu.Lock()
+		tasks := slices.Clone(batch.tasks)
+		batch.mu.Unlock()
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				batch.results = fail115Batch(batch.tasks, fmt.Errorf("115 Open batch processing panicked: %v", recovered))
+				batch.results = fail115Batch(tasks, fmt.Errorf("115 Open batch processing panicked: %v", recovered))
 			}
 		}()
-		batch.results = batch.submitOnce()
+		batch.results = batch.submitOnce(tasks)
 	})
 	return batch.results[current.GetID()]
 }
 
-func (batch *open115Batch) submitOnce() map[string]error {
-	results := make(map[string]error, len(batch.tasks))
-	if len(batch.tasks) < 2 || batch.tasks[0].open115BatchSize != len(batch.tasks) {
-		return fail115Batch(batch.tasks, errors.New("115 Open offline download batch is incomplete"))
+func (batch *open115Batch) submitOnce(tasks []*DownloadTask) map[string]error {
+	results := make(map[string]error, len(tasks))
+	if len(tasks) < 2 || tasks[0].open115BatchSize != len(tasks) {
+		return fail115Batch(tasks, errors.New("115 Open offline download batch is incomplete"))
 	}
 	allFinal := true
-	for _, download := range batch.tasks {
+	for _, download := range tasks {
 		state := download.Open115SubmissionState()
 		if state != SubmissionAccepted && state != SubmissionFailed {
 			allFinal = false
@@ -271,15 +285,21 @@ func (batch *open115Batch) submitOnce() map[string]error {
 		}
 	}
 	if allFinal {
+		batch.mu.Lock()
 		batch.transferSafe = true
+		batch.mu.Unlock()
 		return results
 	}
-	active := make([]*DownloadTask, 0, len(batch.tasks))
-	if batch.tasks[0].Creator == nil {
-		return fail115Batch(batch.tasks, errors.New("115 Open batch creator is unavailable"))
+	active := make([]*DownloadTask, 0, len(tasks))
+	if tasks[0].Creator == nil {
+		return fail115Batch(tasks, errors.New("115 Open batch creator is unavailable"))
 	}
-	ownerID := batch.tasks[0].Creator.ID
-	for _, download := range batch.tasks {
+	ownerID := tasks[0].Creator.ID
+	for _, download := range tasks {
+		if download.Open115SubmissionState() == SubmissionNotSent {
+			results[download.GetID()] = errors.New("115 Open batch item was not sent; retry to submit it")
+			continue
+		}
 		download.mu.RLock()
 		state := SubmissionLegacy
 		if download.open115 != nil {
@@ -288,18 +308,22 @@ func (batch *open115Batch) submitOnce() map[string]error {
 		hasRecord := download.open115 != nil
 		deleted := hasRecord && download.open115.DeletedAt != nil
 		localState := download.Base.GetState()
-		cancelled := download.Base.Ctx().Err() != nil || !hasRecord || deleted || localState == tache.StateCanceling || localState == tache.StateCanceled
+		ctx := download.Base.Ctx()
 		err := download.run115AllowedLocked()
 		download.mu.RUnlock()
-		if download.Creator == nil || download.Creator.ID != ownerID {
-			return fail115Batch(batch.tasks, errors.New("115 Open batch tasks have different owners"))
+		if ctx == nil {
+			return fail115Batch(tasks, errors.New("115 Open batch member is not initialized"))
 		}
-		if download.DstDirPath != batch.tasks[0].DstDirPath || download.DeletePolicy != batch.tasks[0].DeletePolicy {
-			return fail115Batch(batch.tasks, errors.New("115 Open batch tasks have different local destinations or delete policies"))
+		cancelled := ctx.Err() != nil || !hasRecord || deleted || localState == tache.StateCanceling || localState == tache.StateCanceled
+		if download.Creator == nil || download.Creator.ID != ownerID {
+			return fail115Batch(tasks, errors.New("115 Open batch tasks have different owners"))
+		}
+		if download.DstDirPath != tasks[0].DstDirPath || download.DeletePolicy != tasks[0].DeletePolicy {
+			return fail115Batch(tasks, errors.New("115 Open batch tasks have different local destinations or delete policies"))
 		}
 		if cancelled {
-			if download.Ctx().Err() != nil {
-				err = download.Ctx().Err()
+			if ctx.Err() != nil {
+				err = ctx.Err()
 			} else {
 				err = fmt.Errorf("%w: 115 Open task was removed", ErrTaskConflict)
 			}
@@ -310,7 +334,7 @@ func (batch *open115Batch) submitOnce() map[string]error {
 			continue
 		}
 		if err != nil || state != SubmissionPending {
-			interrupted := mark115BatchInterrupted(download.open115BatchID, batch.tasks)
+			interrupted := mark115BatchInterrupted(download.open115BatchID, tasks)
 			results[download.GetID()] = fmt.Errorf("115 Open batch task %s cannot be submitted from state %s: %w", download.GetID(), state, err)
 			if interrupted != nil {
 				results[download.GetID()] = errors.Join(results[download.GetID()], interrupted)
@@ -324,71 +348,122 @@ func (batch *open115Batch) submitOnce() map[string]error {
 	}
 	for _, download := range active[1:] {
 		if download.TempDir != active[0].TempDir {
-			return fail115Batch(batch.tasks, errors.New("115 Open batch tasks have different destination directories"))
+			return fail115Batch(tasks, errors.New("115 Open batch tasks have different destination directories"))
 		}
 	}
 	client, err := active[0].durable115Tool()
 	if err != nil {
-		return fail115Batch(batch.tasks, err)
+		return fail115Batch(tasks, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), open115Timeout)
 	prepared, err := client.Prepare(ctx, active[0].TempDir)
 	cancel()
 	if err != nil {
-		return fail115Batch(batch.tasks, err)
+		return fail115Batch(tasks, err)
 	}
 	if prepared == nil || prepared.Reference.StorageID == 0 || prepared.Reference.AccountID == "" || prepared.Submit == nil || prepared.SubmitBatch == nil {
-		return fail115Batch(batch.tasks, errors.New("115 Open batch preparation returned an incomplete storage binding"))
+		return fail115Batch(tasks, errors.New("115 Open batch preparation returned an incomplete storage binding"))
 	}
 	unlock, err := lock115AccountContext(context.Background(), prepared.Reference.AccountID)
 	if err != nil {
-		return fail115Batch(batch.tasks, err)
+		return fail115Batch(tasks, err)
 	}
 	defer unlock()
-	ready := active[:0]
-	for _, download := range active {
-		if err := download.Ctx().Err(); err != nil {
-			_ = download.set115Submission(SubmissionFailed, "", prepared.Reference)
-			results[download.GetID()] = err
+	for _, member := range active[min(len(active), _115_open.OfflineBatchChunkSize):] {
+		if err := member.set115Submission(SubmissionNotSent, "", prepared.Reference); err != nil {
+			return fail115Batch(tasks, err)
+		}
+	}
+	assignments := make(map[string]mapped115Receipt)
+	for chunk := range slices.Chunk(active, _115_open.OfflineBatchChunkSize) {
+		if err := batch.submitChunk(prepared, chunk, results, assignments); err != nil {
+			for _, member := range active {
+				if member.Open115SubmissionState() == SubmissionNotSent {
+					results[member.GetID()] = fmt.Errorf("115 Open batch item was not sent: %w", err)
+				}
+			}
+			break
+		}
+	}
+	rejectDuplicate115Hashes(assignments)
+	for _, download := range tasks {
+		assignment, exists := assignments[download.GetID()]
+		if !exists {
 			continue
 		}
-		ready = append(ready, download)
-	}
-	active = ready
-	if len(active) == 0 {
-		return results
-	}
-	for _, download := range active {
-		if err := download.set115Submission(SubmissionSubmitting, "", prepared.Reference); err != nil {
-			return fail115Batch(batch.tasks, fmt.Errorf("failed to persist 115 Open batch submission state: %w", err))
+		if assignment.err != nil {
+			state := SubmissionUnknown
+			if assignment.rejected {
+				state = SubmissionFailed
+			}
+			if saveErr := download.set115Submission(state, "", prepared.Reference); saveErr != nil {
+				assignment.err = errors.Join(assignment.err, saveErr)
+			}
+			results[download.GetID()] = assignment.err
+			continue
+		}
+		if saveErr := download.set115Submission(SubmissionAccepted, assignment.hash, prepared.Reference); saveErr != nil {
+			assignment.err = fmt.Errorf("115 Open returned a receipt but it could not be saved: %w", saveErr)
+			results[download.GetID()] = assignment.err
 		}
 	}
+	safe := !slices.ContainsFunc(tasks, func(member *DownloadTask) bool {
+		return member.Open115SubmissionState() == SubmissionUnknown
+	})
+	batch.mu.Lock()
+	batch.transferSafe = safe
+	batch.mu.Unlock()
+	return results
+}
+
+func (batch *open115Batch) filterDispatch(members []*DownloadTask, reference Open115Reference, results map[string]error) []*DownloadTask {
 	batch.dispatchMu.Lock()
-	ready = active[:0]
-	for _, download := range active {
-		download.mu.RLock()
-		cancelled := download.Base.Ctx().Err() != nil || download.Base.GetState() == tache.StateCanceling || download.Base.GetState() == tache.StateCanceled ||
-			download.open115 == nil || download.open115.DeletedAt != nil
-		download.mu.RUnlock()
-		if cancelled {
-			_ = download.set115Submission(SubmissionFailed, "", prepared.Reference)
-			results[download.GetID()] = context.Canceled
+	defer batch.dispatchMu.Unlock()
+	ready := make([]*DownloadTask, 0, len(members))
+	for _, member := range members {
+		member.mu.RLock()
+		state := member.Base.GetState()
+		ctx := member.Base.Ctx()
+		canceled := state == tache.StateCanceling || state == tache.StateCanceled ||
+			member.retired || member.open115 == nil || member.open115.DeletedAt != nil
+		member.mu.RUnlock()
+		if canceled || ctx == nil || ctx.Err() != nil {
+			results[member.GetID()] = errors.Join(context.Canceled, member.set115Submission(SubmissionFailed, "", reference))
 			continue
 		}
-		ready = append(ready, download)
+		ready = append(ready, member)
 	}
-	active = ready
+	return ready
+}
+
+func (batch *open115Batch) submitChunk(prepared *Open115Submission, chunk []*DownloadTask, results map[string]error, assignments map[string]mapped115Receipt) error {
+	active := batch.filterDispatch(chunk, prepared.Reference, results)
+	for _, member := range active {
+		if err := member.set115Submission(SubmissionSubmitting, "", prepared.Reference); err != nil {
+			for _, unsent := range active {
+				results[unsent.GetID()] = errors.Join(err, unsent.set115Submission(SubmissionNotSent, "", prepared.Reference))
+			}
+			return err
+		}
+	}
+	active = batch.filterDispatch(active, prepared.Reference, results)
 	if len(active) == 0 {
-		batch.dispatchMu.Unlock()
-		return results
+		return nil
 	}
-	batch.dispatchStarted = true
-	batch.dispatchMu.Unlock()
 	urls := make([]string, len(active))
 	for index, download := range active {
 		urls[index] = download.Url
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), open115Timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), open115Timeout)
+	defer cancel()
+	beforeLimit := active
+	ctx = _115_open.WithOfflineDispatch(ctx, func(index int) bool {
+		if index == 0 {
+			active = batch.filterDispatch(beforeLimit, prepared.Reference, results)
+		}
+		return results[beforeLimit[index].GetID()] == nil
+	})
+	var err error
 	var receipts []Open115Receipt
 	if len(active) == 1 {
 		hash, submitErr := prepared.Submit(ctx, active[0].Url)
@@ -400,7 +475,9 @@ func (batch *open115Batch) submitOnce() map[string]error {
 	} else {
 		receipts, err = prepared.SubmitBatch(ctx, urls)
 	}
-	cancel()
+	if len(active) == 0 {
+		return nil
+	}
 	if err != nil {
 		state := SubmissionUnknown
 		var rejected *SubmissionRejectedError
@@ -413,39 +490,12 @@ func (batch *open115Batch) submitOnce() map[string]error {
 			}
 			results[download.GetID()] = err
 		}
-		return results
+		return err
 	}
-	assignments := map115Receipts(active, receipts)
-	transferSafe := true
-	for _, download := range active {
-		assignment := assignments[download.GetID()]
-		if assignment.err != nil {
-			state := SubmissionUnknown
-			if assignment.rejected {
-				state = SubmissionFailed
-			}
-			if saveErr := download.set115Submission(state, "", prepared.Reference); saveErr != nil {
-				assignment.err = errors.Join(assignment.err, saveErr)
-			}
-			results[download.GetID()] = assignment.err
-			if !assignment.rejected {
-				transferSafe = false
-			}
-			continue
-		}
-		state := SubmissionAccepted
-		if !assignment.accepted {
-			state = SubmissionFailed
-		}
-		if saveErr := download.set115Submission(state, assignment.hash, prepared.Reference); saveErr != nil {
-			assignment.err = fmt.Errorf("115 Open returned a receipt but it could not be saved: %w", saveErr)
-			results[download.GetID()] = assignment.err
-		} else if !assignment.accepted {
-			results[download.GetID()] = assignment.err
-		}
+	for id, assignment := range match115Receipts(active, receipts) {
+		assignments[id] = assignment
 	}
-	batch.transferSafe = transferSafe
-	return results
+	return nil
 }
 
 func (batch *open115Batch) transferCompleted(download *DownloadTask) error {
@@ -461,48 +511,75 @@ func (batch *open115Batch) transferCompleted(download *DownloadTask) error {
 		batch.completed = make(map[string]bool)
 	}
 	batch.completed[download.GetID()] = true
-	for _, member := range batch.tasks {
-		if batchTransferMemberActive(member) && !batch.completed[member.GetID()] {
-			return nil
+	return batch.transferReady()
+}
+
+func Resume115BatchTransfers(downloads []*DownloadTask) {
+	seen := make(map[*open115Batch]bool)
+	for _, member := range downloads {
+		batch := member.open115Batch
+		if batch != nil && !seen[batch] && member.TempDir != member.DstDirPath {
+			seen[batch] = true
+			batch.resumeTransfer()
 		}
 	}
-	if batch.transferState == "completed" {
-		return nil
+}
+
+func (batch *open115Batch) resumeTransfer() {
+	batch.mu.Lock()
+	defer batch.mu.Unlock()
+	if !batch.transferSafe {
+		return
+	}
+	if err := batch.transferReady(); err != nil {
+		for _, member := range batch.tasks {
+			if batch.completed[member.GetID()] && member.GetState() == tache.StateSucceeded && batch.manifest[member.GetID()] == nil {
+				member.mu.Lock()
+				member.Base.SetState(tache.StateFailed)
+				member.Base.SetErr(err)
+				member.mu.Unlock()
+				member.Persist()
+			}
+		}
+	}
+}
+
+func (batch *open115Batch) transferReady() error {
+	var pending []*DownloadTask
+	for _, member := range batch.tasks {
+		id := member.GetID()
+		if !batch.completed[id] {
+			if batchTransferMemberActive(member) {
+				return nil
+			}
+			continue
+		}
+		if batch.manifest[id] == nil && batchTransferMemberActive(member) {
+			pending = append(pending, member)
+		}
 	}
 	if batch.transferState == "transferring" || batch.transferState == "unknown" {
 		return errors.New("115 Open batch transfer outcome is unknown and will not be repeated")
 	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if batch.manifest == nil {
+		batch.manifest = make(transferManifest)
+	}
+	if batch.transfer == nil {
+		return batch.enqueueTransfers(pending)
+	}
 	if err := batch.setTransferState("transferring"); err != nil {
 		return err
 	}
-	batch.transferOnce.Do(func() {
-		if batch.transfer != nil {
-			batch.transferErr = batch.transfer(download)
-			return
-		}
-		source, actualPath, err := op.GetStorageAndActualPath(download.TempDir)
-		if err != nil {
-			batch.transferErr = err
-			return
-		}
-		reference := download.Open115Reference()
-		bound, ok := source.(*_115_open.Open115)
-		if !ok || source.GetStorage().ID != reference.StorageID {
-			batch.transferErr = errors.New("115 Open temporary path no longer belongs to the original storage")
-			return
-		}
-		batch.transferErr = bound.WithOfflineAccount(download.Ctx(), reference.AccountID, func() error {
-			return transferObjFrom(download.Ctx(), source, actualPath, download.DstDirPath, download.DeletePolicy)
-		})
-	})
-	if batch.transferErr != nil {
-		stateErr := batch.setTransferState("unknown")
-		return errors.Join(batch.transferErr, stateErr)
+	if err := batch.transfer(pending[0]); err != nil {
+		return errors.Join(err, batch.setTransferState("unknown"))
 	}
-	if err := batch.setTransferState("completed"); err != nil {
-		return fmt.Errorf("115 Open batch transferred files but could not persist completion: %w", err)
+	for _, member := range pending {
+		batch.manifest[member.GetID()] = map[string]string{}
 	}
-	return nil
+	return batch.setTransferState("completed")
 }
 
 func (batch *open115Batch) replaceTask(oldTask, newTask *DownloadTask) {
@@ -519,6 +596,17 @@ func (batch *open115Batch) replaceTask(oldTask, newTask *DownloadTask) {
 	}
 }
 
+func (batch *open115Batch) hasReceipt(hash string) bool {
+	batch.mu.Lock()
+	defer batch.mu.Unlock()
+	for _, member := range batch.tasks {
+		if member.Open115Reference().InfoHash == hash {
+			return true
+		}
+	}
+	return false
+}
+
 func batchTransferMemberActive(download *DownloadTask) bool {
 	download.mu.RLock()
 	defer download.mu.RUnlock()
@@ -531,6 +619,14 @@ func batchTransferMemberActive(download *DownloadTask) bool {
 }
 
 func (batch *open115Batch) setTransferState(state string) error {
+	manifest := ""
+	if len(batch.manifest) > 0 {
+		encoded, err := json.Marshal(batch.manifest)
+		if err != nil {
+			return err
+		}
+		manifest = string(encoded)
+	}
 	var err error
 	if batch.persistTransferState != nil {
 		err = batch.persistTransferState(state)
@@ -538,7 +634,7 @@ func (batch *open115Batch) setTransferState(state string) error {
 		if len(batch.tasks) == 0 {
 			return errors.New("115 Open batch has no transfer members")
 		}
-		err = db.SetOfflineDownload115BatchTransferState(batch.tasks[0].open115BatchID, state)
+		err = db.SaveOfflineDownload115BatchTransfer(batch.tasks[0].open115BatchID, state, manifest)
 	}
 	if err != nil {
 		return err
@@ -547,6 +643,7 @@ func (batch *open115Batch) setTransferState(state string) error {
 		download.mu.Lock()
 		if download.open115 != nil {
 			download.open115.BatchTransferState = state
+			download.open115.BatchTransferManifest = manifest
 		}
 		download.mu.Unlock()
 	}
@@ -625,6 +722,11 @@ func normalize115OfflineURL(raw string) (string, bool) {
 }
 
 func sameOfflineURLScheme(a, b string) bool {
+	first, firstKnown := normalize115OfflineURL(a)
+	second, secondKnown := normalize115OfflineURL(b)
+	if firstKnown && secondKnown && first != second {
+		return false
+	}
 	scheme := func(raw string) string {
 		trimmed := strings.TrimSpace(raw)
 		if len(trimmed) > len("ed2k://") && strings.EqualFold(trimmed[:len("ed2k://")], "ed2k://") {
@@ -661,6 +763,12 @@ func classify115Receipt(receipt Open115Receipt) mapped115Receipt {
 }
 
 func map115Receipts(tasks []*DownloadTask, receipts []Open115Receipt) map[string]mapped115Receipt {
+	result := match115Receipts(tasks, receipts)
+	rejectDuplicate115Hashes(result)
+	return result
+}
+
+func match115Receipts(tasks []*DownloadTask, receipts []Open115Receipt) map[string]mapped115Receipt {
 	result := make(map[string]mapped115Receipt, len(tasks))
 	if len(receipts) > len(tasks) {
 		for _, download := range tasks {
@@ -782,7 +890,15 @@ func map115Receipts(tasks []*DownloadTask, receipts []Open115Receipt) map[string
 		}
 	}
 
-	// Stage 4: Reject duplicate cloud hashes without discarding unrelated tasks.
+	for _, download := range tasks {
+		if _, exists := result[download.GetID()]; !exists {
+			result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open did not return an unambiguous receipt for this task")}
+		}
+	}
+	return result
+}
+
+func rejectDuplicate115Hashes(result map[string]mapped115Receipt) {
 	seenHashes := make(map[string]string)
 	for taskID, receipt := range result {
 		if !receipt.accepted {
@@ -796,19 +912,13 @@ func map115Receipts(tasks []*DownloadTask, receipts []Open115Receipt) map[string
 			seenHashes[receipt.hash] = taskID
 		}
 	}
-	for _, download := range tasks {
-		if _, exists := result[download.GetID()]; !exists {
-			result[download.GetID()] = mapped115Receipt{err: errors.New("115 Open did not return an unambiguous receipt for this task")}
-		}
-	}
-	return result
 }
 
 func fail115Batch(tasks []*DownloadTask, err error) map[string]error {
 	result := make(map[string]error, len(tasks))
 	for _, download := range tasks {
 		state := download.Open115SubmissionState()
-		if state != SubmissionAccepted && state != SubmissionFailed {
+		if state != SubmissionAccepted && state != SubmissionFailed && state != SubmissionNotSent {
 			terminal := SubmissionFailed
 			if state == SubmissionSubmitting || state == SubmissionUnknown {
 				terminal = SubmissionUnknown

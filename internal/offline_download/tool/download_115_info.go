@@ -32,6 +32,12 @@ func (t *DownloadTask) Get115TaskInfo() *Open115TaskInfo {
 	if t.open115 != nil {
 		info.InfoHash = t.open115.InfoHash
 		info.SubmissionState = t.open115.SubmissionState
+		if info.SubmissionState == SubmissionNotSent {
+			info.SubmissionState = SubmissionPending
+			if isDownloadTerminal(t.Base.GetState()) && info.InfoHash == "" {
+				info.SubmissionState = SubmissionFailed
+			}
+		}
 		reference = Open115Reference{t.open115.StorageID, t.open115.AccountID, t.open115.InfoHash}
 	}
 	allowedErr := t.cloudDeleteAllowedLocked()

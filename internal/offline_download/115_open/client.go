@@ -190,6 +190,7 @@ func (o *Open115) Lookup(ctx context.Context, reference tool.Open115Reference) (
 		return nil, offlineReferenceError(err)
 	}
 	status := &tool.Open115TaskStatus{
+		FileID:  cloudTask.FileID,
 		State:   cloudTask.Status,
 		Name:    cloudTask.Name,
 		AddTime: cloudTask.AddTime,
